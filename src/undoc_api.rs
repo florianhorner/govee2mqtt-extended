@@ -443,7 +443,7 @@ pub struct UndocApiArguments {
 /// Resolve a config value from a CLI/HA-config field first, falling back to
 /// an environment variable. Three accessors on `UndocApiArguments` share this
 /// shape; collapsing them into one helper keeps future credential additions
-/// (community login, IoT cert) honest.
+/// (IoT cert, further credentials) honest.
 fn opt_arg_or_env(field: &Option<String>, env_var: &str) -> anyhow::Result<Option<String>> {
     match field {
         Some(v) => Ok(Some(v.clone())),
@@ -1029,23 +1029,7 @@ impl GoveeUndocumentedApi {
     }
 
     async fn request_one_clicks(&self, token: Redacted<String>) -> OneClickFetch {
-        let response = match self.send_one_click_request(&token).await {
-            Ok(response) => response,
-            Err(err) => {
-                return OneClickFetch {
-                    unauthorized: false,
-                    result: Err(err),
-                }
-            }
-        };
-        let unauthorized = response.status() == reqwest::StatusCode::UNAUTHORIZED;
-        let result = http_response_body::<OneClickResponse>(response)
-            .await
-            .map(|resp| resp.data.components);
-        OneClickFetch {
-            unauthorized,
-            result,
-        }
+        one_click_fetch_from(self.send_one_click_request(&token).await).await
     }
 
     async fn send_one_click_request(&self, token: &str) -> anyhow::Result<reqwest::Response> {
@@ -1120,6 +1104,29 @@ fn one_click_cache_options() -> CacheGetOptions<'static> {
 struct OneClickFetch {
     unauthorized: bool,
     result: anyhow::Result<Vec<OneClickComponent>>,
+}
+
+/// Classify one Tap-to-Run list response. The status is read before
+/// `http_response_body` consumes the response, because that turns a non-2xx
+/// status into a plain error.
+async fn one_click_fetch_from(sent: anyhow::Result<reqwest::Response>) -> OneClickFetch {
+    let response = match sent {
+        Ok(response) => response,
+        Err(err) => {
+            return OneClickFetch {
+                unauthorized: false,
+                result: Err(err),
+            }
+        }
+    };
+    let unauthorized = response.status() == reqwest::StatusCode::UNAUTHORIZED;
+    let result = http_response_body::<OneClickResponse>(response)
+        .await
+        .map(|resp| resp.data.components);
+    OneClickFetch {
+        unauthorized,
+        result,
+    }
 }
 
 /// Compute step for the Tap-to-Run cache entry.
@@ -1891,27 +1898,106 @@ mod test {
     }
 
     #[tokio::test]
+    async fn one_click_response_http_401_is_unauthorized() {
+        let body = b"{}".to_vec();
+        let (response, server) = fetch_test_http_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            TestHttpBody::Chunked(vec![body]),
+        )
+        .await
+        .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_response_embedded_401_is_not_unauthorized() {
+        let body = br#"{"status":401,"message":"token invalid"}"#.to_vec();
+        let (response, server) =
+            fetch_test_http_response(reqwest::StatusCode::OK, TestHttpBody::Chunked(vec![body]))
+                .await
+                .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_response_send_error_is_not_unauthorized() {
+        let fetched = one_click_fetch_from(Err(anyhow::anyhow!("connect timed out"))).await;
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
     async fn one_click_embedded_401_does_not_drop_the_account_login() {
         let cache = fresh_cache();
         let seeded = seed_stale_one_clicks(&cache).await;
         let calls = OneClickCalls::new();
-        let embedded =
-            from_json::<OneClickResponse, _>(r#"{"status":401,"message":"token invalid"}"#)
-                .map(|resp| resp.data.components);
-        assert!(
-            embedded.is_err(),
-            "an embedded 401 must not parse as a list"
-        );
 
         let list = run_one_click_refresh(&cache, &calls, account_token(), || OneClickFetch {
             unauthorized: false,
-            result: embedded,
+            result: Err(anyhow::anyhow!("embedded status 401")),
         })
         .await
         .expect("an embedded 401 must fall back to the stale list");
 
         assert_eq!(list.len(), seeded);
         assert_eq!(calls.counts(), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn one_click_stale_list_is_not_refreshed_again_within_negative_ttl() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+
+        let first =
+            run_one_click_refresh(&cache, &calls, Err(anyhow::anyhow!("login failed")), || {
+                unreachable!("fetch must not run without a token")
+            })
+            .await
+            .expect("stale list");
+        let second = cache_get_inner(
+            &cache,
+            one_click_cache_options(),
+            fetch_one_clicks_with(
+                async { unreachable!("the re-armed stale entry must be served without a login") },
+                |_token| async { unreachable!("no fetch") },
+                || unreachable!("no invalidate"),
+            ),
+        )
+        .await
+        .expect("re-armed stale list");
+
+        assert_eq!(first.len(), seeded);
+        assert_eq!(second.len(), seeded);
+        assert_eq!(calls.counts(), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn one_click_2fa_login_failure_without_prior_list_is_negative_cached() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+        let login_err = anyhow::Error::from(build_2fa_error(454, false).unwrap());
+
+        let first = run_one_click_refresh(&cache, &calls, Err(login_err), || {
+            unreachable!("fetch must not run without a token")
+        })
+        .await;
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("a negative-cached failure must not refetch")
+        })
+        .await;
+
+        assert!(first.is_err());
+        assert!(second.is_err());
+        assert_eq!(calls.counts(), (1, 0, 0));
     }
 
     #[tokio::test]
@@ -1938,7 +2024,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn one_click_failure_without_prior_list_is_retried_after_negative_ttl_only() {
+    async fn one_click_failure_without_prior_list_is_negative_cached_for_five_minutes() {
         let cache = fresh_cache();
         let calls = OneClickCalls::new();
 
