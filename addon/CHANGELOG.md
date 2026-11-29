@@ -28,6 +28,8 @@ anything is sent.
   new settings before the next state update, and controls the device no longer lists
   are removed. Unchanged settings are not resent. If the one-click or work-mode lookup
   fails, the existing entities are kept rather than removed.
+- A failed scene lookup no longer stops a device's other controls and their state from
+  updating in Home Assistant.
 - A failed cloud status poll is retried after about 1 minute, then 2, 4 and 8, and at
   most every 15 minutes, instead of on every 30-second pass.
 - These fix two known issues from 2026.09.16: the fan card showing a speed the device
@@ -38,8 +40,9 @@ anything is sent.
 - Controls that disappeared while the add-on was stopped, including a work-mode slider
   this version no longer creates because the device lists no usable range, stay in
   Home Assistant. Delete them there by hand.
-- If a scene lookup fails after a cache purge, the device's scene select is removed
-  until scenes load again.
+- If Govee's cloud lists no scenes for a device and the fallback scene lookup also
+  fails, for example after a cache purge, the device's scene select is removed until
+  scenes load again.
 
 ## [2026.09.16-ca472450] - 2026-09-16
 

@@ -698,7 +698,13 @@ impl State {
         sleep(POLL_AFTER_CONTROL_DELAY).await;
 
         log::info!("Polling {device} to get latest state after control");
-        let before = platform_state_snapshot(&device);
+        // Re-read after the delay so a regular poll that landed meanwhile is
+        // not mistaken for this read's change.
+        let before = self
+            .device_by_id(&id)
+            .await
+            .as_ref()
+            .and_then(platform_state_snapshot);
         match self.poll_platform_api(&device).await {
             Ok(true) => {}
             Ok(false) => return,

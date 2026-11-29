@@ -242,12 +242,19 @@ async fn enumerate_device_entities(
 
     if d.device_type() != DeviceType::Light {
         let scenes = if fetch_scenes {
-            SceneModeSelect::new(d, state).await?
+            SceneModeSelect::new(d, state).await
         } else {
-            SceneModeSelect::with_scene_fetch(d, state, false).await?
+            SceneModeSelect::with_scene_fetch(d, state, false).await
         };
-        if let Some(scenes) = scenes {
-            entities.add(scenes);
+        match scenes {
+            Ok(Some(scenes)) => entities.add(scenes),
+            Ok(None) => {}
+            // A failed scene lookup must not cost the device its other
+            // entities or their state updates; keep the published select.
+            Err(err) => {
+                entities.mark_incomplete();
+                log::warn!("Scene list for {d} is unavailable: {err:#}");
+            }
         }
     }
 
@@ -342,6 +349,32 @@ mod test {
     use std::sync::Arc;
 
     const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+
+    #[tokio::test]
+    async fn failed_scene_lookup_keeps_the_device_and_marks_the_list_incomplete() {
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_platform_refresh().await;
+        fixture.info.device_type = DeviceType::AirPurifier;
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("a scene lookup failure must not fail the device");
+        assert!(entities.len() > 0, "the device keeps its other entities");
+        assert!(
+            !entities.is_complete(),
+            "the published scene select must not be removed"
+        );
+    }
 
     fn music_mode_capability(instance: &str) -> DeviceCapability {
         let info = crate::platform_api::test::music_device();
