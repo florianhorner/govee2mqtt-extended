@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+Fan, purifier and humidifier power, speed and mode now show what the device reports
+instead of the setting you asked for, so a failed command no longer looks like it
+worked. Work-mode sliders use the range the device lists (on the H7124 gear mode, 1–3
+for Low, Medium and High), and values the device does not list are refused before
+anything is sent.
+
+### Before you update
+
+- Fan, purifier and humidifier cards can take a few seconds to show a change. When the
+  state comes from the Govee cloud, the bridge reads it about 5 seconds after the
+  command, and once more 15 seconds later if the first read shows no change.
+- Commands on entity topics (fan, switch, number, select, light, humidifier and music
+  sensitivity) must target a control the device shows in Home Assistant. Other device
+  and topic combinations are ignored, and the add-on log names the refused topic.
+- Entity IDs and command topics stay the same. No configuration changes are needed.
+
+### Fixes
+
+- Appliance nightlights keep their last known state, brightness and colour when an AWS
+  IoT update leaves them out, and regular cloud polls refresh them even while IoT
+  updates keep arriving.
+- When a device's controls change while the add-on is running, Home Assistant gets the
+  new settings before the next state update, and controls the device no longer lists
+  are removed. Unchanged settings are not resent. If the one-click or work-mode lookup
+  fails, the existing entities are kept rather than removed.
+- A failed cloud status poll is retried after about 1 minute, then 2, 4 and 8, and at
+  most every 15 minutes, instead of on every 30-second pass.
+- These fix two known issues from 2026.09.16: the fan card showing a speed the device
+  didn't accept, and fans keeping an old speed range after their work modes change.
+
+### Known issues
+
+- Controls that disappeared while the add-on was stopped, including a work-mode slider
+  this version no longer creates because the device lists no usable range, stay in
+  Home Assistant. Delete them there by hand.
+- If a scene lookup fails after a cache purge, the device's scene select is removed
+  until scenes load again.
+
 ## [2026.09.16-ca472450] - 2026-09-16
 
 Govee fans and air purifiers now show up as fan cards. Lights with music mode get a sensitivity slider, two-factor sign-in emails you the code on its own, and switching an H7124's fan on or off leaves its nightlight alone.

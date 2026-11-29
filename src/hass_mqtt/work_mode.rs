@@ -315,6 +315,41 @@ impl WorkMode {
         Some(min..max.checked_add(1)?)
     }
 
+    /// Bounds for a numeric control, including named numeric enum options.
+    /// The enum may have gaps; commands must still pass `accepts_value`.
+    /// Do not change `contiguous_value_range`: preset and fan classification
+    /// depend on its distinction between named and unnamed values.
+    pub fn numeric_value_bounds(&self) -> Option<Range<i64>> {
+        if let Some(range) = &self.value_range {
+            return (range.start < range.end).then(|| range.clone());
+        }
+
+        let mut values = self.values.iter();
+        let first = values.next()?.value.as_i64()?;
+        let (mut min, mut max) = (first, first);
+        for option in values {
+            let value = option.value.as_i64()?;
+            min = min.min(value);
+            max = max.max(value);
+        }
+        Some(min..max.checked_add(1)?)
+    }
+
+    /// Number sliders and preset buttons share a command route. A range
+    /// accepts its members, an enum accepts only listed values, and a
+    /// default-only preset accepts only its default parameter.
+    pub fn accepts_value(&self, value: i64) -> bool {
+        if let Some(range) = &self.value_range {
+            range.contains(&value)
+        } else if !self.values.is_empty() {
+            self.values
+                .iter()
+                .any(|option| option.value.as_i64() == Some(value))
+        } else {
+            value == self.default_value()
+        }
+    }
+
     pub fn should_show_as_preset(&self) -> bool {
         self.contiguous_value_range().is_none() && self.values.is_empty()
     }
@@ -634,6 +669,87 @@ mod test {
     use crate::platform_api::{from_json, DeviceCapabilityKind, HttpDeviceInfo, StructField};
     use serde_json::json;
     use std::collections::HashMap;
+
+    fn named_numeric_mode(values: &[JsonValue]) -> WorkMode {
+        WorkMode {
+            values: values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| WorkModeValue {
+                    value: value.clone(),
+                    name: Some(format!("Option {index}")),
+                    computed_label: String::new(),
+                })
+                .collect(),
+            ..WorkMode::default()
+        }
+    }
+
+    #[test]
+    fn named_numeric_bounds_preserve_enum_membership_and_preset_classification() {
+        let mode = named_numeric_mode(&[json!(4), json!(1), json!(2)]);
+        assert_eq!(mode.numeric_value_bounds(), Some(1..5));
+        assert_eq!(mode.contiguous_value_range(), None);
+        assert!(!mode.should_show_as_preset());
+        for value in [1, 2, 4] {
+            assert!(mode.accepts_value(value));
+        }
+        for value in [0, 3, 5] {
+            assert!(!mode.accepts_value(value));
+        }
+    }
+
+    #[test]
+    fn invalid_numeric_bounds_never_fabricate_a_byte_range() {
+        for values in [
+            vec![],
+            vec![json!(1), json!("2")],
+            vec![json!(1), json!(2.5)],
+            vec![json!(i64::MAX)],
+        ] {
+            assert_eq!(named_numeric_mode(&values).numeric_value_bounds(), None);
+        }
+        let mode = WorkMode {
+            value_range: Some(3..3),
+            ..WorkMode::default()
+        };
+        assert_eq!(mode.numeric_value_bounds(), None);
+        assert!(!mode.accepts_value(3));
+    }
+
+    #[test]
+    fn numeric_range_and_default_only_presets_accept_only_their_values() {
+        let mode = WorkMode {
+            value_range: Some(40..71),
+            ..WorkMode::default()
+        };
+        assert_eq!(mode.numeric_value_bounds(), Some(40..71));
+        assert!(mode.accepts_value(40));
+        assert!(mode.accepts_value(70));
+        assert!(!mode.accepts_value(39));
+        assert!(!mode.accepts_value(71));
+
+        let preset = WorkMode {
+            default_value: Some(json!(0)),
+            ..WorkMode::default()
+        };
+        assert_eq!(preset.numeric_value_bounds(), None);
+        assert!(preset.accepts_value(0));
+        assert!(!preset.accepts_value(1));
+    }
+
+    #[test]
+    fn issue100_kettle_numeric_modes_keep_their_existing_bounds() {
+        let cap: DeviceCapability =
+            from_json(include_str!("../../test-data/work-mode-issue-100.json")).unwrap();
+        let modes = ParsedWorkMode::with_capability(&cap).unwrap();
+        for name in ["Coffee", "Tea", "DIY"] {
+            assert_eq!(
+                modes.mode_by_name(name).unwrap().numeric_value_bounds(),
+                Some(1..5)
+            );
+        }
+    }
 
     /// Pull one SKU's `workMode` capability out of the shared device-list
     /// fixture. These assertions are the whole reason the classifier has three

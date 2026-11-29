@@ -9,28 +9,15 @@ are worked on. PRs and ideas are welcome: [open an issue](https://github.com/flo
 
 User-visible problems with a workaround where one exists.
 
-- On air purifiers such as the H7124, the gear-mode number entity offers 0 to 255 while
-  only 1 to 3 (Low, Medium, High) are valid. Govee rejects the rest with a 400 error and
-  nothing changes on the device. Use the fan card's speed slider or presets instead, and
-  send only valid values from automations. The fix is to derive the bounds from the
-  mode's own values and refuse out-of-range commands (see
-  [wez/govee2mqtt#297](https://github.com/wez/govee2mqtt/issues/297)).
-- On appliances with a nightlight, such as the H7124 and H7143, the Night Light entity can
-  show off whenever an AWS IoT update is the newest state, because those updates carry no
-  nightlight status. It recovers at the next Platform API poll, which can take 15 minutes
-  or longer while IoT updates keep arriving. Where the device has a nightlight toggle
-  switch, that switch stays correct; otherwise add a delay to automations that trigger on
-  the light turning off. The fix is to carry the last known nightlight state over from the
-  Platform API and to schedule polls by when Platform data was last fetched.
-- Without an IoT connection, a fan or air purifier entity runs in optimistic mode, so Home
-  Assistant shows the new speed even when the Platform API command failed or no API key is
-  configured. The humidifier entity has the same pattern. The fix is to publish state only
-  after the command is confirmed.
-- Fan discovery (speed steps and preset modes) is republished only at startup, after a
-  Home Assistant restart, or on `gv2mqtt/purge-caches`. If a later Platform API poll
-  changes a device's work-mode metadata, Home Assistant keeps the old speed range while
-  the bridge uses the new one, which can set a wrong speed or log invalid-preset warnings.
-  Other entity types have the same gap, so the fix is a general republish-on-change path.
+- The bridge remembers which discovery configs it published only while it runs. Controls
+  that disappear while the add-on is stopped stay in Home Assistant and have to be
+  deleted there. The fix is to keep the list of published configs across restarts and
+  clear the ones the bridge no longer creates.
+- When the Platform API returns no scene names, a device's scene list comes from the
+  undocumented API. If that lookup also fails, for example after a cache purge, the
+  scene select is removed from Home Assistant until scenes load again, which loses any
+  customisation of that entity. The fix is to tell a failed scene lookup apart from a
+  device that has no scenes.
 - With `disable_effects` set, or an `allowed_effects` list that leaves out every Music
   effect, the Music Sensitivity slider still appears although no music effect can be
   picked from the effect list. The entity should follow the resolved effect list, keeping
@@ -48,10 +35,6 @@ User-visible problems with a workaround where one exists.
 
 Small, scoped changes that would be accepted as PRs.
 
-- Command topics such as the fan's `set-percentage` accept any device id, not only
-  devices that expose the matching entity, so a mistyped automation can change the work
-  mode of a different appliance. Command routes should reject devices that do not
-  advertise the entity.
 - When LAN and IoT state carry the same timestamp, the bridge picks the IoT state only
   because it was added last, which is why `lan_carry_over_preserves_iot_mode_observation_time`
   fails occasionally. A deterministic tie-break (LAN, then HTTP, then IoT) with injected

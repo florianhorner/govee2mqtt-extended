@@ -229,6 +229,8 @@ effect, send `effect` on its own.
 
 The number entity is the supported interface; these are the topics behind it,
 for driving the bridge directly over MQTT rather than through Home Assistant.
+Only devices that show the Music Sensitivity entity accept these commands; for any
+other device the command is ignored and the add-on log names the refused topic.
 
 |Topic|Direction|Payload|
 |-----|---------|-------|

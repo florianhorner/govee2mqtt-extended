@@ -18,10 +18,12 @@ use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, oneclick_topic, purge_cache_topic};
 use crate::service::state::StateHandle;
 use crate::version_info::govee_version;
+#[cfg(test)]
 use anyhow::Context;
 
 use uuid::Uuid;
 
+#[cfg(test)]
 pub async fn enumerate_all_entites(state: &StateHandle) -> anyhow::Result<EntityList> {
     let mut entities = EntityList::new();
 
@@ -50,7 +52,7 @@ pub async fn enumerate_all_entites(state: &StateHandle) -> anyhow::Result<Entity
     Ok(entities)
 }
 
-async fn enumerate_global_entities(
+pub(crate) async fn enumerate_global_entities(
     _state: &StateHandle,
     entities: &mut EntityList,
 ) -> anyhow::Result<()> {
@@ -59,7 +61,12 @@ async fn enumerate_global_entities(
     Ok(())
 }
 
-async fn enumerate_scenes(state: &StateHandle, entities: &mut EntityList) -> anyhow::Result<()> {
+/// Add one-click scenes. A failed cloud fetch marks the list incomplete so
+/// discovery keeps the scenes that were already published.
+pub(crate) async fn enumerate_scenes(
+    state: &StateHandle,
+    entities: &mut EntityList,
+) -> anyhow::Result<()> {
     if let Some(undoc) = state.get_undoc_client().await {
         match undoc.parse_one_clicks().await {
             Ok(items) => {
@@ -86,6 +93,7 @@ async fn enumerate_scenes(state: &StateHandle, entities: &mut EntityList) -> any
             }
             Err(err) => {
                 log::warn!("Failed to parse one-clicks: {err:#}");
+                entities.mark_incomplete();
             }
         }
     }
@@ -108,8 +116,6 @@ async fn entities_for_work_mode(
         let Some(mode_num) = work_mode.value.as_i64() else {
             continue;
         };
-
-        let range = work_mode.contiguous_value_range();
 
         let show_as_preset = work_mode.should_show_as_preset()
             || quirk
@@ -140,16 +146,29 @@ async fn entities_for_work_mode(
                 }
             }
         } else {
+            let Some(range) = work_mode.numeric_value_bounds() else {
+                log::warn!(
+                    "Skipping work-mode number with invalid numeric bounds: {}",
+                    work_mode.name
+                );
+                continue;
+            };
             let label = work_mode.label().to_string();
 
-            entities.add(WorkModeNumber::new(
+            match WorkModeNumber::new(
                 d,
                 state,
                 label,
                 &work_mode.name,
                 work_mode.value.clone(),
-                range,
-            )?);
+                Some(range),
+            ) {
+                Ok(number) => entities.add(number),
+                Err(error) => log::warn!(
+                    "Skipping invalid work-mode number {}: {error:#}",
+                    work_mode.name
+                ),
+            }
         }
     }
 
@@ -163,7 +182,27 @@ pub async fn enumerate_entities_for_device(
     state: &StateHandle,
     entities: &mut EntityList,
 ) -> anyhow::Result<()> {
+    enumerate_device_entities(d, state, entities, true).await
+}
+
+pub(crate) async fn enumerate_command_entities_for_device(
+    d: &ServiceDevice,
+    state: &StateHandle,
+    entities: &mut EntityList,
+) -> anyhow::Result<()> {
+    enumerate_device_entities(d, state, entities, false).await
+}
+
+async fn enumerate_device_entities(
+    d: &ServiceDevice,
+    state: &StateHandle,
+    entities: &mut EntityList,
+    fetch_scenes: bool,
+) -> anyhow::Result<()> {
     if !d.is_controllable() {
+        // Controllability comes from cloud metadata that can be briefly
+        // missing; keep any published entities rather than removing them all.
+        entities.mark_incomplete();
         return Ok(());
     }
 
@@ -178,7 +217,11 @@ pub async fn enumerate_entities_for_device(
     }
 
     if d.supports_rgb() || d.get_color_temperature_range().is_some() || d.supports_brightness() {
-        entities.add(DeviceLight::for_device(d, state, None).await?);
+        entities.add(if fetch_scenes {
+            DeviceLight::for_device(d, state, None).await?
+        } else {
+            DeviceLight::for_device_with_scene_fetch(d, state, None, false).await?
+        });
     }
 
     // A fan or purifier gets a native `fan.*` entity. Additive: the switch,
@@ -198,7 +241,12 @@ pub async fn enumerate_entities_for_device(
     }
 
     if d.device_type() != DeviceType::Light {
-        if let Some(scenes) = SceneModeSelect::new(d, state).await? {
+        let scenes = if fetch_scenes {
+            SceneModeSelect::new(d, state).await?
+        } else {
+            SceneModeSelect::with_scene_fetch(d, state, false).await?
+        };
+        if let Some(scenes) = scenes {
             entities.add(scenes);
         }
     }
@@ -248,6 +296,7 @@ pub async fn enumerate_entities_for_device(
                     // level down: one malformed capability costs its own
                     // entities, not the device's.
                     if let Err(err) = entities_for_work_mode(d, state, cap, entities).await {
+                        entities.mark_incomplete();
                         log::error!(
                             "Skipping work-mode entities for {d}: {err:#}. The \
                              device keeps its other entities."
@@ -274,7 +323,11 @@ pub async fn enumerate_entities_for_device(
 
         if let Some(segments) = info.supports_segmented_rgb() {
             for n in segments {
-                entities.add(DeviceLight::for_device(d, state, Some(n)).await?);
+                entities.add(if fetch_scenes {
+                    DeviceLight::for_device(d, state, Some(n)).await?
+                } else {
+                    DeviceLight::for_device_with_scene_fetch(d, state, Some(n), false).await?
+                });
             }
         }
     }
@@ -310,6 +363,107 @@ mod test {
             capabilities,
         });
         device
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_number_bounds_preserve_other_modes_and_work_mode_select() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let mut cap = fixture["data"][0]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cap| cap["instance"] == "workMode")
+            .unwrap()
+            .clone();
+        let gears = cap["parameters"]["fields"][1]["options"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mode| mode["name"] == "gearMode")
+            .unwrap();
+        gears["options"] = serde_json::json!([
+            {"name": "Low", "value": 16_777_217},
+            {"name": "High", "value": 16_777_219}
+        ]);
+        let cap: DeviceCapability = serde_json::from_value(cap).unwrap();
+        let device = device_with_capabilities("H9999", vec![cap.clone()]);
+        let state = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        entities_for_work_mode(&device, &state, &cap, &mut entities)
+            .await
+            .unwrap();
+        let topics = entities.command_topics().unwrap();
+        let id = crate::service::hass::topic_safe_id(&device);
+        assert!(topics.contains(&format!("gv2mqtt/{id}/set-work-mode")));
+        assert!(topics.contains(&format!("gv2mqtt/number/{id}/command/sleep/5")));
+        assert!(!topics.contains(&format!("gv2mqtt/number/{id}/command/gearmode/1")));
+    }
+
+    #[tokio::test]
+    async fn heater_named_gears_keep_preset_buttons_instead_of_a_number() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            data: Vec<HttpDeviceInfo>,
+        }
+        let info = serde_json::from_str::<Fixture>(include_str!(
+            "../../test-data/list_devices_issue4.json"
+        ))
+        .unwrap()
+        .data
+        .into_iter()
+        .find(|device| device.sku == "H7131")
+        .unwrap();
+        let cap = info.capability_by_instance("workMode").unwrap().clone();
+        let heater = device_with_capabilities("H7131", vec![cap.clone()]);
+        let without_quirk = device_with_capabilities("TEST", vec![cap.clone()]);
+        let state: StateHandle = Arc::new(State::new());
+
+        let mut presets = EntityList::new();
+        entities_for_work_mode(&heater, &state, &cap, &mut presets)
+            .await
+            .unwrap();
+        let mut numeric = EntityList::new();
+        entities_for_work_mode(&without_quirk, &state, &cap, &mut numeric)
+            .await
+            .unwrap();
+        assert_eq!(
+            presets.len(),
+            6,
+            "three gear buttons, two mode buttons and the select"
+        );
+        assert_eq!(
+            numeric.len(),
+            4,
+            "one gear number, two mode buttons and the select"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_numeric_metadata_skips_only_the_number() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        let info = device.http_device_info.as_mut().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        // Named values cannot form a numeric control when one value is text.
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        json["parameters"]["fields"][1]["options"][0]["options"][0]["value"] =
+            serde_json::json!("invalid");
+        *cap = serde_json::from_value(json).unwrap();
+        let cap = cap.clone();
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        entities_for_work_mode(&device, &state, &cap, &mut entities)
+            .await
+            .unwrap();
+        assert_eq!(
+            entities.len(),
+            4,
+            "three mode buttons and the select survive"
+        );
     }
 
     /// Enumerates against a state that already holds an (empty) scene catalog

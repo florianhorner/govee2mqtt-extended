@@ -109,6 +109,43 @@ pub fn device_id_segment(topic: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// Normalize aliases only on routes whose controls must be advertised by
+/// current discovery. Advanced commands such as music palettes remain separate.
+pub fn canonical_entity_command_topic(topic: &str, canonical_id: &str) -> Option<String> {
+    let routes = [
+        LIGHT_COMMAND_ROUTE,
+        LIGHT_SEGMENT_COMMAND_ROUTE,
+        SWITCH_COMMAND_ROUTE,
+        NUMBER_COMMAND_ROUTE,
+        HUMIDIFIER_SET_MODE_ROUTE,
+        SET_WORK_MODE_ROUTE,
+        MUSIC_SENSITIVITY_COMMAND_ROUTE,
+        MUSIC_SENSITIVITY_CLEAR_ROUTE,
+        HUMIDIFIER_SET_TARGET_ROUTE,
+        SET_TEMPERATURE_ROUTE,
+        SET_MODE_SCENE_ROUTE,
+        FAN_SET_PERCENTAGE_ROUTE,
+        FAN_COMMAND_ROUTE,
+    ];
+    routes.iter().find_map(|route| {
+        param_from_topic(topic, route, "id")?;
+        Some(
+            topic
+                .split('/')
+                .zip(route.split('/'))
+                .map(|(value, pattern)| {
+                    if pattern == ":id" {
+                        canonical_id
+                    } else {
+                        value
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    })
+}
+
 fn param_from_topic<'a>(topic: &'a str, route: &str, param: &str) -> Option<&'a str> {
     let topic_segs: Vec<&str> = topic.split('/').collect();
     let route_segs: Vec<&str> = route.split('/').collect();

@@ -1,5 +1,5 @@
 use crate::lan_api::Client as LanClient;
-use crate::platform_api::GoveeApiClient;
+use crate::platform_api::{DeviceType, GoveeApiClient, HttpDeviceInfo};
 use crate::service::device::Device;
 use crate::service::hass::spawn_hass_integration;
 use crate::service::http::run_http_server;
@@ -9,7 +9,7 @@ use crate::undoc_api::GoveeUndocumentedApi;
 use crate::version_info::govee_version;
 use crate::UndocApiArguments;
 use anyhow::Context;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +22,36 @@ pub struct ServeCommand {
     /// The port on which the HTTP API will listen
     #[arg(long, default_value_t = 8056)]
     http_port: u16,
+}
+
+fn needs_state_poll(device: &Device, now: DateTime<Utc>) -> bool {
+    let poll_interval = device.preferred_poll_interval();
+    if device
+        .last_polled
+        .is_some_and(|last| now - last <= poll_interval)
+    {
+        return false;
+    }
+    if device
+        .platform_poll_retry_at
+        .is_some_and(|retry_at| now < retry_at)
+    {
+        return false;
+    }
+
+    // Appliance IoT updates may omit capabilities such as nightlightToggle.
+    // Their arrival must not postpone the Platform poll that refreshes them.
+    // Lights keep using their freshest state, so a LAN light without IoT
+    // support is not sent to the Platform API while LAN reports are current.
+    let platform_age = device.needs_platform_poll()
+        && device.device_type() != DeviceType::Light
+        && device.http_device_info.is_some();
+    let last_observation = if platform_age {
+        device.last_http_device_state_update
+    } else {
+        device.device_state().map(|state| state.updated)
+    };
+    last_observation.is_none_or(|last| now - last > poll_interval)
 }
 
 async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Result<()> {
@@ -52,24 +82,7 @@ async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Res
         }
     }
 
-    let poll_interval = device.preferred_poll_interval();
-
-    let can_update = match &device.last_polled {
-        None => true,
-        Some(last) => now - last > poll_interval,
-    };
-
-    if !can_update {
-        return Ok(());
-    }
-
-    let device_state = device.device_state();
-    let needs_update = match &device_state {
-        None => true,
-        Some(state) => now - state.updated > poll_interval,
-    };
-
-    if !needs_update {
+    if !needs_state_poll(device, now) {
         return Ok(());
     }
 
@@ -119,11 +132,39 @@ async fn enumerate_devices_via_platform_api(
     };
 
     log::info!("Querying platform API for device list");
-    for info in client.get_devices().await? {
-        let mut device = state.device_mut(&info.sku, &info.device).await;
-        device.set_http_device_info(info);
-    }
+    update_platform_devices(&state, client.get_devices().await?, |device_id| {
+        let state = state.clone();
+        async move { state.notify_of_state_change(&device_id).await }
+    })
+    .await;
     Ok(())
+}
+
+async fn update_platform_devices<F, Fut>(
+    state: &StateHandle,
+    devices: Vec<HttpDeviceInfo>,
+    mut notify: F,
+) where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut changed = Vec::with_capacity(devices.len());
+    for info in devices {
+        let device_id = info.device.clone();
+        {
+            let mut device = state.device_mut(&info.sku, &info.device).await;
+            device.set_http_device_info(info);
+        }
+        changed.push(device_id);
+    }
+    for device_id in changed {
+        // Capability metadata may change without a new state packet. Refresh
+        // discovery independently so one device or broker failure cannot keep
+        // the remaining devices on old metadata.
+        if let Err(error) = notify(device_id.clone()).await {
+            log::error!("Unable to refresh discovery for device {device_id}: {error:#}");
+        }
+    }
 }
 
 async fn enumerate_devices_via_undo_api(
@@ -355,5 +396,161 @@ impl ServeCommand {
         run_http_server(state.clone(), self.http_port)
             .await
             .with_context(|| format!("Starting HTTP service on port {}", self.http_port))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn time() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    fn purifier() -> Device {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let info: crate::platform_api::HttpDeviceInfo =
+            serde_json::from_value(fixture["data"][0].clone()).unwrap();
+        let mut device = Device::new(&info.sku, &info.device);
+        device.set_http_device_info(info);
+        device.set_iot_device_status(crate::lan_api::DeviceStatus::default());
+        device.last_iot_device_status_update = Some(time());
+        assert!(device.needs_platform_poll());
+        device
+    }
+
+    #[tokio::test]
+    async fn one_failed_discovery_refresh_cannot_block_other_devices_metadata() {
+        let info = purifier().http_device_info.unwrap();
+        let mut first = info.clone();
+        first.device = "first-metadata-fixture".to_string();
+        let mut second = info;
+        second.device = "second-metadata-fixture".to_string();
+        let state = Arc::new(crate::service::state::State::new());
+        let notified = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        update_platform_devices(&state, vec![first, second], |id| {
+            let state = state.clone();
+            let notified = notified.clone();
+            async move {
+                // Both metadata records must be stored before any discovery
+                // callback is allowed to fail or wait on external I/O.
+                for expected in ["first-metadata-fixture", "second-metadata-fixture"] {
+                    assert!(state
+                        .device_by_id(expected)
+                        .await
+                        .unwrap()
+                        .http_device_info
+                        .is_some());
+                }
+                notified.lock().await.push(id.clone());
+                anyhow::ensure!(id != "first-metadata-fixture", "synthetic refresh failure");
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(
+            *notified.lock().await,
+            ["first-metadata-fixture", "second-metadata-fixture"]
+        );
+    }
+
+    #[test]
+    fn fresh_iot_packets_cannot_starve_an_appliance_platform_poll() {
+        let mut device = purifier();
+        device.last_http_device_state_update = Some(time() - chrono::Duration::seconds(901));
+        device.last_polled = Some(time() - chrono::Duration::seconds(901));
+        assert!(needs_state_poll(&device, time()));
+
+        device.last_http_device_state_update = Some(time());
+        assert!(!needs_state_poll(&device, time()));
+    }
+
+    #[test]
+    fn absent_platform_observation_requires_poll_despite_fresh_iot() {
+        let device = purifier();
+        assert!(needs_state_poll(&device, time()));
+    }
+
+    #[test]
+    fn failed_platform_polls_keep_the_retry_throttle() {
+        let mut device = purifier();
+        for age in [-60, 0, 899, 900] {
+            device.last_polled = Some(time() - chrono::Duration::seconds(age));
+            assert!(!needs_state_poll(&device, time()), "last poll age={age}");
+        }
+        device.last_polled = Some(time() - chrono::Duration::seconds(901));
+        assert!(needs_state_poll(&device, time()));
+    }
+
+    #[test]
+    fn platform_observation_retains_the_existing_poll_interval_boundary() {
+        let mut device = purifier();
+        device.last_http_device_state_update = Some(time() - chrono::Duration::seconds(900));
+        assert!(!needs_state_poll(&device, time()));
+        device.last_http_device_state_update = Some(time() - chrono::Duration::seconds(901));
+        assert!(needs_state_poll(&device, time()));
+    }
+
+    #[test]
+    fn failed_platform_poll_retries_after_its_backoff() {
+        let mut device = purifier();
+        device.platform_poll_retry_at = Some(time() + chrono::Duration::seconds(60));
+        assert!(!needs_state_poll(&device, time()));
+        assert!(!needs_state_poll(
+            &device,
+            time() + chrono::Duration::seconds(59)
+        ));
+        assert!(needs_state_poll(
+            &device,
+            time() + chrono::Duration::seconds(60)
+        ));
+    }
+
+    #[test]
+    fn platform_poll_backoff_doubles_up_to_the_poll_interval() {
+        let mut device = purifier();
+        for expected in [60, 120, 240, 480, 900, 900, 900] {
+            let before = Utc::now();
+            device.note_platform_poll_attempt();
+            let delay = device.platform_poll_retry_at.unwrap() - before;
+            let expected = chrono::Duration::seconds(expected);
+            assert!(delay >= expected, "{delay} < {expected}");
+            assert!(delay < expected + chrono::Duration::seconds(5), "{delay}");
+        }
+        device.note_platform_poll_success();
+        assert_eq!(device.platform_poll_failures, 0);
+        assert_eq!(device.platform_poll_retry_at, None);
+    }
+
+    #[test]
+    fn lan_light_without_iot_is_not_sent_to_platform_while_lan_is_fresh() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let mut info: crate::platform_api::HttpDeviceInfo =
+            serde_json::from_value(fixture["data"][0].clone()).unwrap();
+        info.sku = "H9999".to_string();
+        info.device_type = DeviceType::Light;
+        let mut device = Device::new(&info.sku, &info.device);
+        device.set_http_device_info(info);
+        assert!(device.needs_platform_poll());
+        device.set_lan_device_status(crate::lan_api::DeviceStatus::default());
+        device.last_lan_device_status_update = Some(time());
+        assert!(!needs_state_poll(&device, time()));
+        device.last_lan_device_status_update = Some(time() - chrono::Duration::seconds(901));
+        assert!(needs_state_poll(&device, time()));
+    }
+
+    #[test]
+    fn iot_capable_lights_and_native_humidifiers_still_use_latest_device_state() {
+        for sku in ["H6073", "H7160"] {
+            let mut device = Device::new(sku, "AA:BB:CC:DD:EE:FF:11:22");
+            assert!(!device.needs_platform_poll(), "{sku}");
+            device.set_iot_device_status(crate::lan_api::DeviceStatus::default());
+            device.last_iot_device_status_update = Some(time());
+            assert!(!needs_state_poll(&device, time()), "{sku}");
+            device.last_iot_device_status_update = Some(time() - chrono::Duration::seconds(901));
+            assert!(needs_state_poll(&device, time()), "{sku}");
+        }
     }
 }

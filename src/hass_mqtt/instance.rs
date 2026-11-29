@@ -4,12 +4,209 @@ use crate::service::state::StateHandle;
 use anyhow::Context;
 use async_trait::async_trait;
 use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscoveryConfig {
+    integration: &'static str,
+    unique_id: String,
+    device_id: String,
+    payload: Value,
+}
+
+pub fn discovery_config<T: Serialize>(
+    integration: &'static str,
+    base: &EntityConfig,
+    config: &T,
+) -> anyhow::Result<DiscoveryConfig> {
+    Ok(DiscoveryConfig {
+        integration,
+        unique_id: base.unique_id.clone(),
+        device_id: base
+            .device
+            .identifiers
+            .first()
+            .context("discovery device has no identifier")?
+            .clone(),
+        payload: serde_json::to_value(config)?,
+    })
+}
+
+impl DiscoveryConfig {
+    fn topic(&self, prefix: &str) -> String {
+        format!("{prefix}/{}/{}/config", self.integration, self.unique_id)
+    }
+
+    fn command_topics(&self) -> impl Iterator<Item = &str> {
+        self.payload.as_object().into_iter().flat_map(|object| {
+            object.iter().filter_map(|(name, value)| {
+                (name == "command_topic" || name.ends_with("_command_topic"))
+                    .then(|| value.as_str())
+                    .flatten()
+            })
+        })
+    }
+
+    pub(crate) async fn publish(
+        &self,
+        state: &StateHandle,
+        client: &HassClient,
+    ) -> anyhow::Result<()> {
+        client
+            .publish_obj(
+                self.topic(&state.get_hass_disco_prefix().await),
+                &self.payload,
+            )
+            .await
+    }
+}
 
 #[async_trait]
 pub trait EntityInstance: Send + Sync {
-    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()>;
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig>;
+
+    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
+        let config = self.discovery_config()?;
+        config.publish(state, client).await
+    }
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()>;
+}
+
+#[async_trait]
+pub(crate) trait DiscoveryPublisher: Send + Sync {
+    async fn publish_discovery(
+        &self,
+        entity: &(dyn EntityInstance + Send + Sync),
+        state: &StateHandle,
+        registration: bool,
+    ) -> anyhow::Result<()>;
+    async fn remove_discovery(&self, topic: &str) -> anyhow::Result<()>;
+}
+
+type DeviceDiscoveryCache = Arc<Mutex<BTreeMap<String, Value>>>;
+
+#[derive(Default)]
+pub(crate) struct DiscoveryRegistry {
+    by_device: Mutex<HashMap<String, DeviceDiscoveryCache>>,
+    refresh_permits: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl DiscoveryRegistry {
+    pub(crate) async fn acquire(&self, device_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let permit = self
+            .refresh_permits
+            .lock()
+            .await
+            .entry(device_id.to_string())
+            .or_default()
+            .clone();
+        permit.lock_owned().await
+    }
+
+    pub(crate) async fn current_device(
+        &self,
+        state: &StateHandle,
+        identifier: &str,
+        device_id: &str,
+    ) -> (
+        tokio::sync::OwnedMutexGuard<()>,
+        Option<crate::service::device::Device>,
+    ) {
+        let permit = self.acquire(identifier).await;
+        (permit, state.device_by_id(device_id).await)
+    }
+
+    async fn cache_for(&self, device_id: &str) -> DeviceDiscoveryCache {
+        self.by_device
+            .lock()
+            .await
+            .entry(device_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Publish changed discovery and remove topics that are no longer listed.
+    /// Removal is skipped when enumeration marked the list incomplete (for
+    /// example after a failed cloud fetch), so a transient error cannot delete
+    /// working entities and their Home Assistant customisations.
+    pub(crate) async fn refresh<P: DiscoveryPublisher>(
+        &self,
+        entities: &EntityList,
+        state: &StateHandle,
+        publisher: &P,
+        force: bool,
+        empty_device: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let remove_missing = entities.is_complete();
+        self.reconcile(
+            entities,
+            state,
+            publisher,
+            force,
+            empty_device,
+            remove_missing,
+        )
+        .await
+    }
+
+    async fn reconcile<P: DiscoveryPublisher>(
+        &self,
+        entities: &EntityList,
+        state: &StateHandle,
+        publisher: &P,
+        force: bool,
+        empty_device: Option<&str>,
+        remove_missing: bool,
+    ) -> anyhow::Result<()> {
+        let prefix = state.get_hass_disco_prefix().await;
+        let mut grouped = BTreeMap::<String, Vec<_>>::new();
+        if let Some(device) = empty_device {
+            grouped.entry(device.to_string()).or_default();
+        }
+        for entity in &entities.entities {
+            let config = entity.discovery_config()?;
+            grouped
+                .entry(config.device_id.clone())
+                .or_default()
+                .push((entity, config));
+        }
+
+        for (device_id, entries) in grouped {
+            // One publisher per device, including removal and cache updates.
+            // Retain only successfully published payloads so failures retry.
+            let device_cache = self.cache_for(&device_id).await;
+            let mut previous = device_cache.lock().await;
+            let desired: HashSet<_> = entries
+                .iter()
+                .map(|(_, config)| config.topic(&prefix))
+                .collect();
+            for (entity, config) in entries {
+                let topic = config.topic(&prefix);
+                if force || previous.get(&topic) != Some(&config.payload) {
+                    publisher
+                        .publish_discovery(entity.as_ref(), state, force)
+                        .await?;
+                    previous.insert(topic, config.payload);
+                }
+            }
+            if !remove_missing {
+                continue;
+            }
+            let removed: Vec<_> = previous
+                .keys()
+                .filter(|topic| !desired.contains(*topic))
+                .cloned()
+                .collect();
+            for topic in removed {
+                publisher.remove_discovery(&topic).await?;
+                previous.remove(&topic);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn publish_entity_config<T: Serialize>(
@@ -19,8 +216,6 @@ pub async fn publish_entity_config<T: Serialize>(
     base: &EntityConfig,
     config: &T,
 ) -> anyhow::Result<()> {
-    // TODO: remember all published topics for future GC
-
     let disco = state.get_hass_disco_prefix().await;
     let topic = format!(
         "{disco}/{integration}/{unique_id}/config",
@@ -33,6 +228,7 @@ pub async fn publish_entity_config<T: Serialize>(
 #[derive(Default, Clone)]
 pub struct EntityList {
     entities: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
+    incomplete: bool,
 }
 
 impl EntityList {
@@ -47,7 +243,9 @@ impl EntityList {
     /// Append another list's entities. Used to merge a device's entities in
     /// only after that device's enumeration has fully succeeded, so a
     /// failure partway through doesn't leave a partial set behind.
+    #[cfg(test)]
     pub fn extend(&mut self, other: EntityList) {
+        self.incomplete |= other.incomplete;
         self.entities.extend(other.entities);
     }
 
@@ -55,20 +253,31 @@ impl EntityList {
         self.entities.len()
     }
 
-    pub async fn publish_config(
-        &self,
-        state: &StateHandle,
-        client: &HassClient,
-    ) -> anyhow::Result<()> {
-        // Allow HASS time to process each entity before registering the next
-        let delay = tokio::time::Duration::from_millis(100);
-        for e in &self.entities {
-            e.publish_config(state, client)
-                .await
-                .context("EntityList::publish_config")?;
-            tokio::time::sleep(delay).await;
+    /// Record that enumeration skipped entities after an error, so missing
+    /// entries must not be treated as removed.
+    pub fn mark_incomplete(&mut self) {
+        self.incomplete = true;
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.incomplete
+    }
+
+    #[cfg(test)]
+    pub fn discovery_payloads(&self) -> anyhow::Result<Vec<Value>> {
+        self.entities
+            .iter()
+            .map(|entity| Ok(entity.discovery_config()?.payload))
+            .collect()
+    }
+
+    pub fn command_topics(&self) -> anyhow::Result<HashSet<String>> {
+        let mut topics = HashSet::new();
+        for entity in &self.entities {
+            let config = entity.discovery_config()?;
+            topics.extend(config.command_topics().map(str::to_string));
         }
-        Ok(())
+        Ok(topics)
     }
 
     pub async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -78,5 +287,434 @@ impl EntityList {
                 .context("EntityList::notify_state")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ConfigEntity(DiscoveryConfig);
+
+    #[async_trait]
+    impl EntityInstance for ConfigEntity {
+        fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+            Ok(self.0.clone())
+        }
+
+        async fn notify_state(&self, _client: &HassClient) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<(String, Value, bool)>>,
+        fail_next: AtomicBool,
+        fail_id: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl DiscoveryPublisher for Recorder {
+        async fn publish_discovery(
+            &self,
+            entity: &(dyn EntityInstance + Send + Sync),
+            state: &StateHandle,
+            registration: bool,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !self.fail_next.swap(false, Ordering::SeqCst),
+                "publish failed"
+            );
+            let config = entity.discovery_config()?;
+            anyhow::ensure!(
+                self.fail_id.lock().await.as_deref() != Some(config.unique_id.as_str()),
+                "publish failed"
+            );
+            self.events.lock().await.push((
+                config.topic(&state.get_hass_disco_prefix().await),
+                config.payload,
+                registration,
+            ));
+            Ok(())
+        }
+
+        async fn remove_discovery(&self, topic: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !self.fail_next.swap(false, Ordering::SeqCst),
+                "remove failed"
+            );
+            self.events
+                .lock()
+                .await
+                .push((topic.to_string(), Value::Null, false));
+            Ok(())
+        }
+    }
+
+    async fn state() -> StateHandle {
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .set_hass_disco_prefix("homeassistant".to_string())
+            .await;
+        state
+    }
+
+    fn entities(configs: &[(&str, Value)]) -> EntityList {
+        let mut result = EntityList::new();
+        for (id, payload) in configs {
+            result.add(ConfigEntity(DiscoveryConfig {
+                integration: "fan",
+                unique_id: id.to_string(),
+                device_id: "gv2mqtt-fixture".to_string(),
+                payload: payload.clone(),
+            }));
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn discovery_changes_publish_once_and_registration_forces_a_resend() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let original = entities(&[(
+            "fan",
+            json!({"speed_range_max": 3, "preset_modes": ["Sleep", "Turbo"]}),
+        )]);
+        registry
+            .refresh(&original, &state, &recorder, true, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(&original, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), 1);
+
+        let changed = entities(&[(
+            "fan",
+            json!({"speed_range_max": 2, "preset_modes": ["Sleep"]}),
+        )]);
+        registry
+            .refresh(&changed, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(&changed, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(&changed, &state, &recorder, true, None)
+            .await
+            .unwrap();
+        let events = recorder.events.lock().await;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].1["speed_range_max"], 2);
+        assert_eq!(events[1].1["preset_modes"], json!(["Sleep"]));
+        assert_eq!(
+            events.iter().map(|event| event.2).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_discovery_topics_are_cleared_including_an_empty_device() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let original = entities(&[
+            (
+                "fan",
+                json!({"command_topic":"gv2mqtt/fan/fixture/command"}),
+            ),
+            (
+                "preset",
+                json!({"command_topic":"gv2mqtt/fixture/set-work-mode"}),
+            ),
+        ]);
+        registry
+            .refresh(&original, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        let remaining = entities(&[(
+            "fan",
+            json!({"command_topic":"gv2mqtt/fan/fixture/command"}),
+        )]);
+        registry
+            .refresh(&remaining, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(
+                &EntityList::new(),
+                &state,
+                &recorder,
+                false,
+                Some("gv2mqtt-fixture"),
+            )
+            .await
+            .unwrap();
+        let events = recorder.events.lock().await;
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[2],
+            (
+                "homeassistant/fan/preset/config".to_string(),
+                Value::Null,
+                false
+            )
+        );
+        assert_eq!(
+            events[3],
+            (
+                "homeassistant/fan/fan/config".to_string(),
+                Value::Null,
+                false
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_lists_keep_existing_discovery_until_a_full_refresh() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let original = entities(&[("service", json!({"a": 1})), ("scene", json!({"b": 2}))]);
+        registry
+            .refresh(&original, &state, &recorder, true, None)
+            .await
+            .unwrap();
+        // A failed scene fetch leaves only the service entity in the list.
+        let mut partial = entities(&[("service", json!({"a": 1}))]);
+        partial.mark_incomplete();
+        registry
+            .refresh(&partial, &state, &recorder, true, None)
+            .await
+            .unwrap();
+        assert!(recorder
+            .events
+            .lock()
+            .await
+            .iter()
+            .all(|event| event.1 != Value::Null));
+
+        let complete = entities(&[("service", json!({"a": 1}))]);
+        registry
+            .refresh(&complete, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        let events = recorder.events.lock().await;
+        assert_eq!(
+            events.last().unwrap(),
+            &(
+                "homeassistant/fan/scene/config".to_string(),
+                Value::Null,
+                false
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn state_only_changes_on_a_real_purifier_resend_no_discovery() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let info: crate::platform_api::HttpDeviceInfo =
+            serde_json::from_value(fixture["data"][0].clone()).unwrap();
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        state
+            .device_mut(&info.sku, &info.device)
+            .await
+            .set_http_device_info(info.clone());
+        let enumerate = || async {
+            let device = state.device_by_id(&info.device).await.unwrap();
+            let mut entities = EntityList::new();
+            crate::hass_mqtt::enumerator::enumerate_command_entities_for_device(
+                &device,
+                &state,
+                &mut entities,
+            )
+            .await
+            .unwrap();
+            entities
+        };
+        let first = enumerate().await;
+        assert!(first.len() > 3);
+        registry
+            .refresh(&first, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        let published = recorder.events.lock().await.len();
+        assert_eq!(published, first.len());
+
+        for on in [true, false] {
+            state
+                .device_mut(&info.sku, &info.device)
+                .await
+                .set_iot_device_status(crate::lan_api::DeviceStatus {
+                    on,
+                    ..Default::default()
+                });
+            let next = enumerate().await;
+            registry
+                .refresh(&next, &state, &recorder, false, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(recorder.events.lock().await.len(), published);
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_publications_and_removals_remain_retryable() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let original = entities(&[("fan", json!({"speed_range_max": 3}))]);
+        recorder.fail_next.store(true, Ordering::SeqCst);
+        assert!(registry
+            .refresh(&original, &state, &recorder, false, None)
+            .await
+            .is_err());
+        registry
+            .refresh(&original, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), 1);
+
+        recorder.fail_next.store(true, Ordering::SeqCst);
+        assert!(registry
+            .refresh(
+                &EntityList::new(),
+                &state,
+                &recorder,
+                false,
+                Some("gv2mqtt-fixture")
+            )
+            .await
+            .is_err());
+        registry
+            .refresh(
+                &EntityList::new(),
+                &state,
+                &recorder,
+                false,
+                Some("gv2mqtt-fixture"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn partial_publication_is_remembered_for_removal_after_metadata_reverts() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let original = entities(&[("A", json!({"speed_range_max": 3}))]);
+        registry
+            .refresh(&original, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        let expanded = entities(&[
+            ("A", json!({"speed_range_max": 3})),
+            ("B", json!({"preset_modes": ["Sleep"]})),
+            ("C", json!({"preset_modes": ["Turbo"]})),
+        ]);
+        *recorder.fail_id.lock().await = Some("C".to_string());
+        assert!(registry
+            .refresh(&expanded, &state, &recorder, false, None)
+            .await
+            .is_err());
+        *recorder.fail_id.lock().await = None;
+        registry
+            .refresh(&original, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        let events = recorder.events.lock().await;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].0, "homeassistant/fan/B/config");
+        assert_eq!(
+            events[2],
+            ("homeassistant/fan/B/config".to_string(), Value::Null, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_serialization_does_not_block_other_device_permits() {
+        let registry = Arc::new(DiscoveryRegistry::default());
+        let first = registry.acquire("one").await;
+        let waiting_registry = registry.clone();
+        let waiter = tokio::spawn(async move { waiting_registry.acquire("one").await });
+        tokio::task::yield_now().await;
+        let other =
+            tokio::time::timeout(std::time::Duration::from_secs(1), registry.acquire("two"))
+                .await
+                .unwrap();
+        assert!(!waiter.is_finished());
+        drop(other);
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_refresh_reads_metadata_after_its_permit_is_granted() {
+        let registry = Arc::new(DiscoveryRegistry::default());
+        let state = state().await;
+        let device_id = "AA:BB:CC:DD:EE:FF:11:22";
+        {
+            let mut device = state.device_mut("H7124", device_id).await;
+            let fixture: Value =
+                serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+            device
+                .set_http_device_info(serde_json::from_value(fixture["data"][0].clone()).unwrap());
+        }
+        let first = registry.acquire("gv2mqtt-fixture").await;
+        let pending_registry = registry.clone();
+        let pending_state = state.clone();
+        let waiter = tokio::spawn(async move {
+            pending_registry
+                .current_device(&pending_state, "gv2mqtt-fixture", device_id)
+                .await
+        });
+        tokio::task::yield_now().await;
+        {
+            let mut device = state.device_mut("H7124", device_id).await;
+            device.http_device_info.as_mut().unwrap().device_name = "Updated appliance".to_string();
+        }
+        drop(first);
+        let (_permit, device) = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(device.unwrap().name(), "Updated appliance");
+    }
+
+    #[test]
+    fn command_inventory_uses_only_actual_serialized_command_fields() {
+        let list = entities(&[(
+            "fan",
+            json!({
+                "command_topic": "gv2mqtt/fan/fixture/command",
+                "percentage_command_topic": "gv2mqtt/fan/fixture/set-percentage",
+                "preset_mode_command_topic": "gv2mqtt/fixture/set-work-mode",
+                "state_topic": "gv2mqtt/fan/fixture/state",
+                "oscillation_command_topic": null
+            }),
+        )]);
+        assert_eq!(
+            list.command_topics().unwrap(),
+            HashSet::from([
+                "gv2mqtt/fan/fixture/command".to_string(),
+                "gv2mqtt/fan/fixture/set-percentage".to_string(),
+                "gv2mqtt/fixture/set-work-mode".to_string()
+            ])
+        );
     }
 }
