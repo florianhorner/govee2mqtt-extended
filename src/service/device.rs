@@ -263,7 +263,19 @@ impl Device {
     pub fn set_iot_device_status(&mut self, status: LanDeviceStatus) {
         self.iot_device_status.replace(status);
         self.last_iot_device_status_update.replace(Utc::now());
-        self.clear_scene_if_light_powered_off(self.compute_iot_device_state());
+        // Without a native nightlight report, an appliance IoT packet says
+        // nothing about the light: master power is separate, and the nightlight
+        // state it carries over from the last Platform poll is not new evidence.
+        // Clearing on it would drop a scene the bridge applied after that poll;
+        // the next Platform poll clears it if the light is really off.
+        let carried_nightlight = self.device_type() != DeviceType::Light
+            && self.nightlight_state.is_none()
+            && self
+                .compute_http_device_state()
+                .is_some_and(|state| state.light_on.is_some());
+        if !carried_nightlight {
+            self.clear_scene_if_light_powered_off(self.compute_iot_device_state());
+        }
     }
 
     pub fn set_http_device_info(&mut self, info: HttpDeviceInfo) {
@@ -805,6 +817,21 @@ mod test {
         assert_eq!(state.brightness, platform.brightness);
         assert_eq!(state.color, platform.color);
         assert_eq!(state.kelvin, platform.kelvin);
+    }
+
+    #[test]
+    fn appliance_iot_update_keeps_a_scene_applied_after_the_last_poll() {
+        // The last poll saw the nightlight off; a scene applied since then
+        // must survive an IoT packet that says nothing about the nightlight.
+        let mut device = purifier_with_nightlight(Some(false));
+        device.set_active_scene(Some("Aurora"));
+        device.set_iot_device_status(status_with_mode(Some(5)));
+        assert_eq!(device.active_scene_name(), Some("Aurora"));
+
+        // The next Platform poll that still reports the light off clears it.
+        let platform = device.http_device_state.clone().unwrap();
+        device.set_http_device_state(platform);
+        assert_eq!(device.active_scene_name(), None);
     }
 
     #[test]

@@ -13,9 +13,10 @@ anything is sent.
 - Fan, purifier and humidifier cards can take a few seconds to show a change. When the
   state comes from the Govee cloud, the bridge reads it about 5 seconds after the
   command, and once more 15 seconds later if the first read shows no change.
-- Commands on entity topics (fan, switch, number, select, light, humidifier and music
-  sensitivity) must target a control the device shows in Home Assistant. Other device
-  and topic combinations are ignored, and the add-on log names the refused topic.
+- Commands on entity topics (fan, switch, number, select, light and light segment,
+  humidifier, target temperature and music sensitivity) must target a control the device
+  shows in Home Assistant. Other device and topic combinations are ignored, and the
+  add-on log names the refused topic. Target temperature still accepts either °C or °F.
 - Entity IDs and command topics stay the same. No configuration changes are needed.
 
 ### Fixes

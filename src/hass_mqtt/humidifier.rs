@@ -58,7 +58,6 @@ pub struct Humidifier {
 impl Humidifier {
     pub async fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
         let _quirk = device.resolve_quirk();
-        let optimistic = false;
 
         let device_class = if device.device_type() == DeviceType::Humidifier {
             Some("humidifier")
@@ -138,7 +137,7 @@ impl Humidifier {
                 mode_state_topic,
                 modes,
                 state_topic,
-                optimistic,
+                optimistic: false,
             },
             device_id: device.id.to_string(),
             state: state.clone(),

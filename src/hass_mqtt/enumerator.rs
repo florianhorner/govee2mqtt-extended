@@ -290,7 +290,7 @@ async fn enumerate_device_entities(
                     // switch, sensors and an on/off-only fan -- but that
                     // promise was hollow while this `?` aborted the whole
                     // device's enumeration two arms later, discarding the
-                    // scratch list `enumerate_all_entites` had built.
+                    // entity list built for the device.
                     //
                     // Same isolation the per-device loop already applies, one
                     // level down: one malformed capability costs its own

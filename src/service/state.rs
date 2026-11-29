@@ -4,7 +4,9 @@ use crate::ble::{
 use crate::lan_api::{
     Client as LanClient, DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice,
 };
-use crate::platform_api::{DeviceCapability, DeviceType, GoveeApiClient, MusicModeSettings};
+use crate::platform_api::{
+    DeviceCapability, DeviceCapabilityKind, DeviceType, GoveeApiClient, MusicModeSettings,
+};
 use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
 use crate::service::hass::{topic_safe_id, HassClient};
@@ -21,6 +23,11 @@ use tokio::sync::{
     MappedMutexGuard, Mutex, MutexGuard, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore,
 };
 use tokio::time::{sleep, Duration};
+
+/// The Platform API can lag a command, so the first read waits this long.
+const POLL_AFTER_CONTROL_DELAY: Duration = Duration::from_secs(5);
+/// A second read for reported-state-only devices whose first read showed no change.
+const POLL_AFTER_CONTROL_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SceneCatalogCategory {
@@ -688,7 +695,7 @@ impl State {
         // by the platform API isn't guaranteed to be
         // coherent with the command we just issued
         // right away :-/
-        sleep(Duration::from_secs(5)).await;
+        sleep(POLL_AFTER_CONTROL_DELAY).await;
 
         log::info!("Polling {device} to get latest state after control");
         let before = platform_state_snapshot(&device);
@@ -716,7 +723,7 @@ impl State {
             .await
             .is_some_and(|current| platform_state_snapshot(&current) == before);
         if reported_state_only && unchanged {
-            sleep(Duration::from_secs(15)).await;
+            sleep(POLL_AFTER_CONTROL_RETRY_DELAY).await;
             log::info!("Polling {device} again; the first read showed no change");
             if let Err(err) = self.poll_platform_api(&device).await {
                 log::error!("Polling {device} failed: {err:#}");
@@ -1110,18 +1117,59 @@ fn enrich_scene_names(
         .collect()
 }
 
+/// The controllable part of the cached Platform state. Sensor readings such as
+/// air quality or filter life drift between polls, so including them would make
+/// a read that still predates a command look like a change.
 fn platform_state_snapshot(device: &Device) -> Option<serde_json::Value> {
-    device
-        .http_device_state
-        .as_ref()
-        .and_then(|state| serde_json::to_value(state).ok())
+    let state = device.http_device_state.as_ref()?;
+    let controls: Vec<_> = state
+        .capabilities
+        .iter()
+        .filter(|cap| {
+            !matches!(
+                cap.kind,
+                DeviceCapabilityKind::Property
+                    | DeviceCapabilityKind::Event
+                    | DeviceCapabilityKind::Online
+            )
+        })
+        .collect();
+    serde_json::to_value(controls).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform_api::test::SceneCatalogFixture;
-    use crate::platform_api::{DeviceCapabilityKind, GoveeApiClient, HttpDeviceInfo};
+    use crate::platform_api::{GoveeApiClient, HttpDeviceInfo};
+
+    #[test]
+    fn sensor_drift_does_not_count_as_a_state_change_after_control() {
+        use crate::platform_api::{DeviceCapabilityState, HttpDeviceState};
+        let with = |mode: u32, air_quality: u32| {
+            let mut device = Device::new("H7124", "AA:BB:CC:DD:EE:FF:00:11");
+            device.set_http_device_state(HttpDeviceState {
+                sku: device.sku.clone(),
+                device: device.id.clone(),
+                capabilities: vec![
+                    DeviceCapabilityState {
+                        kind: DeviceCapabilityKind::WorkMode,
+                        instance: "workMode".to_string(),
+                        state: serde_json::json!({"value": {"workMode": 1, "modeValue": mode}}),
+                    },
+                    DeviceCapabilityState {
+                        kind: DeviceCapabilityKind::Property,
+                        instance: "airQuality".to_string(),
+                        state: serde_json::json!({"value": air_quality}),
+                    },
+                ],
+            });
+            platform_state_snapshot(&device)
+        };
+
+        assert_eq!(with(1, 10), with(1, 42), "a sensor reading moved");
+        assert_ne!(with(1, 10), with(2, 10), "the controlled work mode changed");
+    }
 
     #[tokio::test]
     async fn failed_platform_poll_records_attempt_without_refreshing_observation() {

@@ -161,14 +161,16 @@ async fn ensure_entity_command_is_advertised(
     }
     let label = device_id_segment(topic).context("entity command has no device id")?;
     let device = state.resolve_device_read_only(label).await?;
-    let canonical = canonical_entity_command_topic(topic, &topic_safe_id(&device))
+    let device_id = topic_safe_id(&device);
+    let canonical = canonical_entity_command_topic(topic, &device_id)
         .context("entity command route could not be normalized")?;
     let mut entities = EntityList::new();
     enumerate_command_entities_for_device(&device, state, &mut entities).await?;
-    anyhow::ensure!(
-        entities.command_topics()?.contains(&canonical),
-        "device does not advertise MQTT command {canonical}"
-    );
+    let advertised = entities.command_topics()?.into_iter().any(|advertised| {
+        canonical_entity_command_topic(&advertised, &device_id).as_deref()
+            == Some(canonical.as_str())
+    });
+    anyhow::ensure!(advertised, "device does not advertise MQTT command {topic}");
     Ok(())
 }
 

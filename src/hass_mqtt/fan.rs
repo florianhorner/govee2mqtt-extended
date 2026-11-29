@@ -107,7 +107,8 @@ impl Fan {
     /// Missing or unparseable `workMode` metadata still yields an on/off-only
     /// fan when platform metadata and `powerSwitch` are present. Returning an
     /// error would cost the device its switch and sensors too, because
-    /// `enumerate_all_entites` drops the whole device's scratch entity list.
+    /// `publish_device_discovery` drops the whole device's entity list when
+    /// enumeration fails.
     /// Upstream wez/govee2mqtt#713 is exactly this case: an H1310 ceiling fan
     /// has a power toggle and no usable `workMode`, and must gain a working
     /// on/off fan rather than lose everything. `Ok(None)` is reserved for a
