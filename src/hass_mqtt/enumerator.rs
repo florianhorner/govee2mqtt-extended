@@ -146,7 +146,10 @@ async fn entities_for_work_mode(
                 }
             }
         } else {
+            // A skipped number may have been published before, so the list
+            // is incomplete and the published one is kept.
             let Some(range) = work_mode.numeric_value_bounds() else {
+                entities.mark_incomplete();
                 log::warn!(
                     "Skipping work-mode number with invalid numeric bounds: {}",
                     work_mode.name
@@ -164,10 +167,13 @@ async fn entities_for_work_mode(
                 Some(range),
             ) {
                 Ok(number) => entities.add(number),
-                Err(error) => log::warn!(
-                    "Skipping invalid work-mode number {}: {error:#}",
-                    work_mode.name
-                ),
+                Err(error) => {
+                    entities.mark_incomplete();
+                    log::warn!(
+                        "Skipping invalid work-mode number {}: {error:#}",
+                        work_mode.name
+                    )
+                }
             }
         }
     }
@@ -223,11 +229,10 @@ async fn enumerate_device_entities(
             DeviceLight::for_device_with_scene_fetch(d, state, None, false).await
         };
         let light = light?;
-        // An appliance nightlight whose scene list is unavailable keeps its
-        // published config, effects included, but still reports its state.
-        // A forced registration announces it without effects.
-        // Lights keep the earlier behaviour of an empty effect list.
-        if light.effects_unavailable && d.device_type() != DeviceType::Light {
+        // A light or appliance nightlight whose scene list is unavailable
+        // keeps its published config, effects included, but still reports
+        // its state. A forced registration announces it without effects.
+        if light.effects_unavailable {
             entities.add_state_only(light);
         } else {
             entities.add(light);
@@ -409,6 +414,47 @@ mod test {
     }
 
     #[tokio::test]
+    async fn failed_scene_lookup_keeps_a_lights_published_effects() {
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_platform_refresh().await;
+        fixture.info.device_type = DeviceType::Light;
+        fixture.info.capabilities.push(DeviceCapability {
+            kind: crate::platform_api::DeviceCapabilityKind::ColorSetting,
+            instance: "colorRgb".to_string(),
+            parameters: None,
+            alarm_type: None,
+            event_state: None,
+        });
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("a scene lookup failure must not fail the light");
+        assert_eq!(
+            entities.state_only_len(),
+            1,
+            "the light still reports state"
+        );
+        assert!(
+            !entities
+                .discovery_payloads()
+                .unwrap()
+                .iter()
+                .any(|payload| payload.get("supported_color_modes").is_some()),
+            "no light config with an emptied effect list goes out"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_fallback_scene_lookup_keeps_the_scene_select() {
         // No nightlight, so only the scene select can mark the list
         // incomplete. The Platform API lists no names and the fallback
@@ -526,6 +572,10 @@ mod test {
         assert!(topics.contains(&format!("gv2mqtt/{id}/set-work-mode")));
         assert!(topics.contains(&format!("gv2mqtt/number/{id}/command/sleep/5")));
         assert!(!topics.contains(&format!("gv2mqtt/number/{id}/command/gearmode/1")));
+        assert!(
+            !entities.is_complete(),
+            "a published gear number must survive an unrepresentable range"
+        );
     }
 
     #[tokio::test]
@@ -591,6 +641,10 @@ mod test {
             entities.len(),
             4,
             "three mode buttons and the select survive"
+        );
+        assert!(
+            !entities.is_complete(),
+            "a published gear number must survive invalid metadata"
         );
     }
 

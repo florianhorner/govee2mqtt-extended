@@ -10,10 +10,10 @@ anything is sent.
 
 ### Before you update
 
-- Fan, purifier and humidifier cards can take a few seconds to show a change. When a
-  device has neither an AWS IoT nor a LAN connection, the bridge reads its state from the
-  Govee cloud about 5 seconds after the command, and once more 15 seconds later if the
-  first read shows no change.
+- Fan, purifier and humidifier cards can take a few seconds to show a change. Unless
+  the device reports its state over LAN (or, for lights and the H7160, over AWS IoT),
+  the bridge reads its state from the Govee cloud about 5 seconds after the command, and
+  once more 15 seconds later if the first read shows no change.
 - Commands on entity topics (fan, switch, number, select, light and light segment,
   humidifier, target temperature and music sensitivity) must target a control the device
   shows in Home Assistant. Other device and topic combinations are ignored, and the
@@ -32,8 +32,8 @@ anything is sent.
   are removed. Unchanged settings are not resent. If the one-click or work-mode lookup
   fails, the existing entities are kept rather than removed.
 - A failed scene lookup no longer stops a device's other controls and their state from
-  updating in Home Assistant, and no longer removes the scene select or empties a
-  nightlight's effect list.
+  updating in Home Assistant, and no longer removes the scene select or empties the
+  effect list of a light or nightlight.
 - A failed cloud status poll is retried after about 1, 2, 4 and 8 minutes, then at the
   device's regular poll interval (15 minutes for most devices) until it succeeds, instead
   of on every 30-second pass.
@@ -46,13 +46,18 @@ anything is sent.
   this version no longer creates because the device lists no usable range, stay in
   Home Assistant. Delete them there by hand.
 - If the scene lookup fails while the add-on starts or Home Assistant restarts, the
-  scene select is missing from Home Assistant until scenes load again, and an appliance
-  nightlight shows no effects for that time. If the one-click lookup fails then,
+  scene select is missing from Home Assistant until scenes load again, and a light or
+  appliance nightlight shows no effects for that time. If the one-click lookup fails then,
   one-click scenes are missing until you press Purge Caches or Home Assistant or the
   add-on restarts again.
 - If one Govee device list leaves out a control the device still has, Home Assistant
-  removes that entity with its customisations. It comes back without them once the
-  control is listed again.
+  removes that entity with its customisations. The same happens to the scene select
+  when Govee answers with an empty scene list for a device that has scenes. The entity
+  comes back without its customisations once Govee lists it again.
+- After a command, a fan, purifier or humidifier card can keep its old value until the
+  next regular poll (about 15 minutes) when the cloud has not caught up by the second
+  read, a read fails, the first read picks up an unrelated change, or a second command
+  to the same device within about 5 seconds skips its read.
 - When an H7124 is switched off from the Govee app or its button, its nightlight can
   show as on, with its last scene, until the next cloud poll.
 - A work-mode slider whose listed values have a gap (for example 1, 2 and 4) still

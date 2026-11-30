@@ -19,7 +19,7 @@ use crate::hass_mqtt::number::mqtt_number_command;
 use crate::hass_mqtt::select::mqtt_set_mode_scene;
 use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
-use crate::platform_api::{from_json, DeviceType};
+use crate::platform_api::{from_json, DeviceCapabilityKind, DeviceType};
 use crate::service::device::Device as ServiceDevice;
 use crate::service::state::StateHandle;
 use crate::temperature::TemperatureScale;
@@ -176,11 +176,22 @@ async fn ensure_entity_command_is_advertised(
             == Some(canonical.as_str())
     });
     // The gate sees only cached scene names, which a purge or a failed
-    // lookup empties while Home Assistant still shows the select. Govee
-    // rejects a scene name the device does not have.
+    // lookup empties while Home Assistant still shows the select. Only a
+    // device with a scene or mode capability can have that select, and
+    // Govee rejects a scene name the device does not have.
     let scene_select_cold = device.device_type() != DeviceType::Light
         && device.cached_scene_names().is_empty()
-        && canonical == SET_MODE_SCENE_ROUTE.replace(":id", &device_id);
+        && canonical == SET_MODE_SCENE_ROUTE.replace(":id", &device_id)
+        && device.http_device_info.as_ref().is_none_or(|info| {
+            info.capabilities.iter().any(|cap| {
+                matches!(
+                    cap.kind,
+                    DeviceCapabilityKind::DynamicScene
+                        | DeviceCapabilityKind::DynamicSetting
+                        | DeviceCapabilityKind::Mode
+                )
+            })
+        });
     anyhow::ensure!(
         advertised || scene_select_cold,
         "device does not advertise MQTT command {topic}"
@@ -416,11 +427,11 @@ impl DiscoveryPublisher for HassClient {
     ) -> anyhow::Result<()> {
         if registration {
             entity.publish_config(state, self).await?;
+            // Avoid flooding Home Assistant during a full registration sweep.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         } else {
             entity.discovery_config()?.publish(state, self).await?;
         }
-        // Avoid flooding Home Assistant during a full registration sweep.
-        tokio::time::sleep(Duration::from_millis(100)).await;
         Ok(())
     }
 
@@ -1462,6 +1473,17 @@ mod tests {
         ensure_entity_command_is_advertised(&state, &topic)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_refuses_the_scene_select_without_a_scene_capability() {
+        let (state, device) = state_with_fixture_device("H7141").await;
+        let topic = format!("gv2mqtt/{}/set-mode-scene", topic_safe_id(&device));
+        assert!(device.cached_scene_names().is_empty());
+        let err = ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("does not advertise"));
     }
 
     #[tokio::test]

@@ -151,16 +151,24 @@ async fn update_platform_devices<F, Fut>(
     let mut changed = Vec::with_capacity(devices.len());
     for info in devices {
         let device_id = info.device.clone();
-        {
+        let unchanged = {
             let mut device = state.device_mut(&info.sku, &info.device).await;
+            let previous = device
+                .http_device_info
+                .as_ref()
+                .and_then(|old| serde_json::to_value(old).ok());
+            let unchanged = previous.is_some() && previous == serde_json::to_value(&info).ok();
             device.set_http_device_info(info);
+            unchanged
+        };
+        if !unchanged {
+            changed.push(device_id);
         }
-        changed.push(device_id);
     }
     for device_id in changed {
         // Capability metadata may change without a new state packet. Refresh
-        // discovery independently so one device or broker failure cannot keep
-        // the remaining devices on old metadata.
+        // discovery for each changed device independently so one device or
+        // broker failure cannot keep the remaining devices on old metadata.
         if let Err(error) = notify(device_id.clone()).await {
             log::error!("Unable to refresh discovery for device {device_id}: {error:#}");
         }
@@ -453,6 +461,32 @@ mod test {
             *notified.lock().await,
             ["first-metadata-fixture", "second-metadata-fixture"]
         );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_device_list_refreshes_no_discovery() {
+        let info = purifier().http_device_info.unwrap();
+        let state = Arc::new(crate::service::state::State::new());
+        let notified = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let notify = |id: String| {
+            let notified = notified.clone();
+            async move {
+                notified.lock().await.push(id);
+                Ok(())
+            }
+        };
+        update_platform_devices(&state, vec![info.clone()], notify).await;
+        update_platform_devices(&state, vec![info.clone()], notify).await;
+        assert_eq!(
+            notified.lock().await.len(),
+            1,
+            "the repeat list is unchanged"
+        );
+
+        let mut renamed = info;
+        renamed.device_name = "Renamed purifier".to_string();
+        update_platform_devices(&state, vec![renamed], notify).await;
+        assert_eq!(notified.lock().await.len(), 2, "a changed device refreshes");
     }
 
     #[test]

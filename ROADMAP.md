@@ -14,15 +14,19 @@ User-visible problems with a workaround where one exists.
   deleted there. The fix is to keep the list of published configs across restarts and
   clear the ones the bridge no longer creates.
 - If the scene lookup fails while the add-on starts or Home Assistant restarts, the scene
-  select is not announced until scenes load again, and an appliance nightlight is
-  announced without effects for that time. One-click scenes whose lookup fails then are
+  select is not announced until scenes load again, and a light or appliance nightlight
+  is announced without effects for that time. One-click scenes whose lookup fails then are
   only announced again at the next registration (Purge Caches or a restart), because
   nothing refreshes them in between. The fix is to keep the last published configs and
   resend them on registration.
 - A control missing from one Govee device list is removed from Home Assistant at once,
-  which loses its customisations if Govee only left it out by mistake. The fix is to
-  remove a config only after it has been missing from two device-list refreshes in a
-  row.
+  which loses its customisations if Govee only left it out by mistake. An empty but
+  successful scene reply removes the scene select the same way. The fix is to remove a
+  config only after it has been missing from two refreshes in a row.
+- After a command, a fan, purifier or humidifier card can keep its old value until the
+  next regular poll when the cloud lags past the second read, a read fails, the first
+  read sees an unrelated change, or a second command within about 5 seconds skips its
+  read. The fix is to re-read until the commanded field changes or a deadline passes.
 - When an H7124 is switched off outside the bridge, AWS IoT reports the master power but
   not the nightlight, so the nightlight keeps its last cloud state and scene until the
   next cloud poll. On models whose master power also switches the nightlight, an IoT
