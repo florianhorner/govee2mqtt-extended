@@ -738,8 +738,12 @@ impl GoveeUndocumentedApi {
     ///
     /// Best-effort, not a lock: `cache_get_inner` builds a fresh `Topic` (and so
     /// a fresh per-key listener map) on every call, so two concurrent logins
-    /// could both miss the marker. Not reachable today -- initial discovery in
-    /// `serve` is sequential and bails before the periodic task is spawned.
+    /// could both miss the marker. Initial discovery in `serve` is sequential
+    /// and bails before the periodic discovery task is spawned. After that,
+    /// the Tap-to-Run fetch (HA registration, the web UI's one-click
+    /// endpoints, scene commands) also calls `login_account_cached`. If the
+    /// cached account login has expired and Govee asks for 2FA, one of those
+    /// racing the periodic discovery can send a second email.
     async fn request_2fa_code_cached<Fut>(
         &self,
         cache: &sqlite_cache::Cache,
@@ -1021,15 +1025,13 @@ impl GoveeUndocumentedApi {
             one_click_cache_options(),
             fetch_one_clicks_with(
                 async { Ok(self.login_account_cached().await?.token) },
-                |token| self.request_one_clicks(token),
+                |token| async move {
+                    one_click_fetch_from(self.send_one_click_request(&token).await).await
+                },
                 || self.invalidate_account_login(),
             ),
         )
         .await
-    }
-
-    async fn request_one_clicks(&self, token: Redacted<String>) -> OneClickFetch {
-        one_click_fetch_from(self.send_one_click_request(&token).await).await
     }
 
     async fn send_one_click_request(&self, token: &str) -> anyhow::Result<reqwest::Response> {
@@ -1106,9 +1108,7 @@ struct OneClickFetch {
     result: anyhow::Result<Vec<OneClickComponent>>,
 }
 
-/// Classify one Tap-to-Run list response. The status is read before
-/// `http_response_body` consumes the response, because that turns a non-2xx
-/// status into a plain error.
+/// Classify one Tap-to-Run list response into a `OneClickFetch`.
 async fn one_click_fetch_from(sent: anyhow::Result<reqwest::Response>) -> OneClickFetch {
     let response = match sent {
         Ok(response) => response,
