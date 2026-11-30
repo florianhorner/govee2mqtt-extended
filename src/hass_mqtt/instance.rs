@@ -193,6 +193,16 @@ impl DiscoveryRegistry {
                 }
             }
             if !remove_missing {
+                if force {
+                    // A forced registration that skipped some topics did not
+                    // re-announce them. Mark them stale so the next pass resends
+                    // them if they are listed again, or removes them if not.
+                    for (topic, payload) in previous.iter_mut() {
+                        if !desired.contains(topic) {
+                            *payload = Value::Null;
+                        }
+                    }
+                }
                 continue;
             }
             let removed: Vec<_> = previous
@@ -561,6 +571,26 @@ mod test {
             .await
             .unwrap();
         assert_eq!(recorder.events.lock().await.len(), published);
+
+        // Home Assistant restarts while the lookup still fails: the forced
+        // registration cannot re-announce the light, so once scenes load
+        // again its unchanged config has to be sent.
+        registry
+            .refresh(&partial, &state, &recorder, true, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(&original, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorder.events.lock().await.last().unwrap(),
+            &(
+                "homeassistant/fan/light/config".to_string(),
+                json!({"fx": [1]}),
+                false
+            )
+        );
     }
 
     #[tokio::test]

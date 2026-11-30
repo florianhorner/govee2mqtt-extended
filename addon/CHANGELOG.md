@@ -43,6 +43,9 @@ anything is sent.
 - If Govee's cloud lists no scenes for a device and the fallback scene lookup also
   fails, for example after a cache purge, the device's scene select is removed until
   scenes load again, and an appliance nightlight loses its effect list for that time.
+- If the scene lookup fails while the add-on starts or Home Assistant restarts, an
+  appliance nightlight and the scene select are missing from Home Assistant until
+  scenes load again.
 - When an H7124 is switched off from the Govee app or its button, its nightlight can
   show as on, with its last scene, until the next cloud poll.
 - A work-mode slider whose listed values have a gap (for example 1, 2 and 4) still
