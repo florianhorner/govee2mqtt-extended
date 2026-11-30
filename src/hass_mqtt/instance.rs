@@ -183,6 +183,15 @@ impl DiscoveryRegistry {
                 .iter()
                 .map(|(_, config)| config.topic(&prefix))
                 .collect();
+            if force {
+                // A forced registration re-announces everything. Until each
+                // topic is published again, mark it stale, so a skipped or
+                // failed topic is resent by the next pass that lists it and
+                // removed by the next complete pass that does not.
+                for payload in previous.values_mut() {
+                    *payload = Value::Null;
+                }
+            }
             for (entity, config) in entries {
                 let topic = config.topic(&prefix);
                 if force || previous.get(&topic) != Some(&config.payload) {
@@ -193,16 +202,6 @@ impl DiscoveryRegistry {
                 }
             }
             if !remove_missing {
-                if force {
-                    // A forced registration that skipped some topics did not
-                    // re-announce them. Mark them stale so the next pass resends
-                    // them if they are listed again, or removes them if not.
-                    for (topic, payload) in previous.iter_mut() {
-                        if !desired.contains(topic) {
-                            *payload = Value::Null;
-                        }
-                    }
-                }
                 continue;
             }
             let removed: Vec<_> = previous
@@ -590,6 +589,40 @@ mod test {
                 json!({"fx": [1]}),
                 false
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_forced_registration_resends_on_the_next_pass() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let list = entities(&[("service", json!({"a": 1})), ("scene", json!({"b": 2}))]);
+        registry
+            .refresh(&list, &state, &recorder, true, None)
+            .await
+            .unwrap();
+
+        // Home Assistant restarts and the first publish of the forced
+        // registration fails, so neither config is re-announced.
+        recorder.fail_next.store(true, Ordering::SeqCst);
+        assert!(registry
+            .refresh(&list, &state, &recorder, true, None)
+            .await
+            .is_err());
+        let before = recorder.events.lock().await.len();
+        registry
+            .refresh(&list, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        let events = recorder.events.lock().await;
+        let resent: Vec<_> = events[before..].iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(
+            resent,
+            [
+                "homeassistant/fan/service/config",
+                "homeassistant/fan/scene/config"
+            ]
         );
     }
 

@@ -21,7 +21,9 @@ User-visible problems with a workaround where one exists.
   device that has no scenes.
 - If the scene lookup fails while the add-on starts or Home Assistant restarts, an
   appliance nightlight and the scene select are not announced until scenes load again.
-  The fix is to keep the last published configs and resend them on registration.
+  One-click scenes whose lookup fails then are only announced again at the next
+  registration, because nothing refreshes them in between. The fix is to keep the last
+  published configs and resend them on registration.
 - When an H7124 is switched off outside the bridge, AWS IoT reports the master power but
   not the nightlight, so the nightlight keeps its last cloud state and scene until the
   next cloud poll. On models whose master power also switches the nightlight, an IoT
