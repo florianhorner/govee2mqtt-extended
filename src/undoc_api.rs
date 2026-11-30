@@ -2047,6 +2047,129 @@ mod test {
         );
     }
 
+    #[tokio::test]
+    async fn one_click_response_http_200_returns_components() {
+        let body = include_bytes!("../test-data/undoc-one-click.json").to_vec();
+        let (response, server) =
+            fetch_test_http_response(reqwest::StatusCode::OK, TestHttpBody::Chunked(vec![body]))
+                .await
+                .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert_eq!(
+            fetched.result.expect("a 200 list must parse").len(),
+            sample_one_clicks().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn one_click_response_http_500_is_not_unauthorized() {
+        let body = b"{}".to_vec();
+        let (response, server) = fetch_test_http_response(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            TestHttpBody::Chunked(vec![body]),
+        )
+        .await
+        .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    /// A 200 body that is otherwise a valid list but carries an embedded 401
+    /// must still fail, so the stale list is served instead of an empty one.
+    #[tokio::test]
+    async fn one_click_response_well_formed_embedded_401_is_an_error() {
+        let body = br#"{"data":{"components":[]},"message":"token invalid","status":401}"#.to_vec();
+        let (response, server) =
+            fetch_test_http_response(reqwest::StatusCode::OK, TestHttpBody::Chunked(vec![body]))
+                .await
+                .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_loopback_http_401_drops_the_login_and_keeps_the_stale_list() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+        let (response, server) = fetch_test_http_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            TestHttpBody::Chunked(vec![b"{}".to_vec()]),
+        )
+        .await
+        .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        let list = run_one_click_refresh(&cache, &calls, account_token(), || fetched)
+            .await
+            .expect("an HTTP 401 must fall back to the stale list");
+
+        assert_eq!(list.len(), seeded);
+        assert_eq!(calls.counts(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn one_click_http_401_without_prior_list_drops_the_login_and_is_negative_cached() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+
+        let first = run_one_click_refresh(&cache, &calls, account_token(), || OneClickFetch {
+            unauthorized: true,
+            result: Err(anyhow::anyhow!("HTTP 401 Unauthorized")),
+        })
+        .await;
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("a negative-cached failure must not refetch")
+        })
+        .await;
+
+        assert!(first.is_err());
+        assert!(second.is_err());
+        assert_eq!(calls.counts(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn one_click_login_failure_is_flattened_and_labelled() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+        let login_err = anyhow::Error::from(NoCacheError(anyhow::anyhow!(
+            "Govee login returned HTTP 503"
+        )));
+
+        let err = run_one_click_refresh(&cache, &calls, Err(login_err), || {
+            unreachable!("fetch must not run without a token")
+        })
+        .await
+        .expect_err("a login failure without a prior list must fail");
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("the flattened failure must be negative-cached")
+        })
+        .await;
+
+        assert!(err.downcast_ref::<NoCacheError>().is_none());
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("Govee account login for Tap-to-Run failed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Govee login returned HTTP 503"),
+            "{rendered}"
+        );
+        assert!(second.is_err());
+        assert_eq!(calls.counts(), (1, 0, 0));
+    }
+
     #[test]
     fn issue36() {
         let resp: OneClickResponse =
