@@ -16,7 +16,8 @@ User-visible problems with a workaround where one exists.
 - When the Platform API returns no scene names, a device's scene list comes from the
   undocumented API. If that lookup also fails, for example after a cache purge, the
   scene select is removed from Home Assistant until scenes load again, which loses any
-  customisation of that entity. The fix is to tell a failed scene lookup apart from a
+  customisation of that entity, and an appliance nightlight loses its effect list for
+  that time. The fix is to tell a failed scene lookup apart from a
   device that has no scenes.
 - When an H7124 is switched off outside the bridge, AWS IoT reports the master power but
   not the nightlight, so the nightlight keeps its last cloud state and scene until the

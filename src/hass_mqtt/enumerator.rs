@@ -222,15 +222,14 @@ async fn enumerate_device_entities(
         } else {
             DeviceLight::for_device_with_scene_fetch(d, state, None, false).await
         };
-        match light {
-            Ok(light) => entities.add(light),
-            // An appliance nightlight whose scene list is unavailable keeps
-            // its published config until the lookup succeeds.
-            Err(err) if d.device_type() != DeviceType::Light => {
-                entities.mark_incomplete();
-                log::warn!("Nightlight for {d} is not refreshed: {err:#}");
-            }
-            Err(err) => return Err(err),
+        let light = light?;
+        // An appliance nightlight whose scene list is unavailable keeps its
+        // published config, effects included, but still reports its state.
+        // Lights keep the earlier behaviour of an empty effect list.
+        if light.effects_unavailable && d.device_type() != DeviceType::Light {
+            entities.add_state_only(light);
+        } else {
+            entities.add(light);
         }
     }
 
@@ -392,7 +391,13 @@ mod test {
             !entities.is_complete(),
             "the published scene select and nightlight must not be removed"
         );
-        // The nightlight is left out rather than republished with no effects.
+        // The nightlight keeps reporting state but is not republished with
+        // an emptied effect list.
+        assert_eq!(
+            entities.state_only_len(),
+            1,
+            "the nightlight still reports state"
+        );
         let payloads = entities.discovery_payloads().unwrap();
         assert!(
             !payloads

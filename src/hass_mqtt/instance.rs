@@ -228,6 +228,9 @@ pub async fn publish_entity_config<T: Serialize>(
 #[derive(Default, Clone)]
 pub struct EntityList {
     entities: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
+    /// Entities whose state is published but whose discovery config is not
+    /// refreshed this pass, because it was built from a failed lookup.
+    state_only: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
     incomplete: bool,
 }
 
@@ -240,6 +243,13 @@ impl EntityList {
         self.entities.push(Arc::new(e));
     }
 
+    /// Publish this entity's state but keep its previously published
+    /// discovery config, and mark the list incomplete so it is not removed.
+    pub fn add_state_only<E: EntityInstance + Send + Sync + 'static>(&mut self, e: E) {
+        self.state_only.push(Arc::new(e));
+        self.incomplete = true;
+    }
+
     /// Append another list's entities. Used to merge a device's entities in
     /// only after that device's enumeration has fully succeeded, so a
     /// failure partway through doesn't leave a partial set behind.
@@ -247,10 +257,16 @@ impl EntityList {
     pub fn extend(&mut self, other: EntityList) {
         self.incomplete |= other.incomplete;
         self.entities.extend(other.entities);
+        self.state_only.extend(other.state_only);
     }
 
     pub fn len(&self) -> usize {
-        self.entities.len()
+        self.entities.len() + self.state_only.len()
+    }
+
+    #[cfg(test)]
+    pub fn state_only_len(&self) -> usize {
+        self.state_only.len()
     }
 
     /// Record that enumeration skipped entities after an error, so missing
@@ -273,7 +289,7 @@ impl EntityList {
 
     pub fn command_topics(&self) -> anyhow::Result<HashSet<String>> {
         let mut topics = HashSet::new();
-        for entity in &self.entities {
+        for entity in self.entities.iter().chain(&self.state_only) {
             let config = entity.discovery_config()?;
             topics.extend(config.command_topics().map(str::to_string));
         }
@@ -281,7 +297,7 @@ impl EntityList {
     }
 
     pub async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
-        for e in &self.entities {
+        for e in self.entities.iter().chain(&self.state_only) {
             e.notify_state(client)
                 .await
                 .context("EntityList::notify_state")?;
@@ -515,6 +531,36 @@ mod test {
                 false
             )
         );
+    }
+
+    #[tokio::test]
+    async fn state_only_entities_keep_their_published_config() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let original = entities(&[("service", json!({"a": 1})), ("light", json!({"fx": [1]}))]);
+        registry
+            .refresh(&original, &state, &recorder, true, None)
+            .await
+            .unwrap();
+        let published = recorder.events.lock().await.len();
+
+        // The light's effects could not be loaded: it stays for state updates,
+        // with a payload that would otherwise replace the published one.
+        let mut partial = entities(&[("service", json!({"a": 1}))]);
+        partial.add_state_only(ConfigEntity(DiscoveryConfig {
+            integration: "fan",
+            unique_id: "light".to_string(),
+            device_id: "gv2mqtt-fixture".to_string(),
+            payload: json!({"fx": []}),
+        }));
+        assert!(!partial.is_complete());
+        assert_eq!(partial.len(), 2);
+        registry
+            .refresh(&partial, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), published);
     }
 
     #[tokio::test]

@@ -63,6 +63,9 @@ pub struct DeviceLight {
     light: LightConfig,
     device_id: String,
     state: StateHandle,
+    /// The scene lookup failed, so `effect_list` is not the device's real list
+    /// and this config must not replace the one already published.
+    pub(crate) effects_unavailable: bool,
 }
 
 #[async_trait]
@@ -182,6 +185,7 @@ impl DeviceLight {
             seg = segment.map(|n| format!("-{n}")).unwrap_or_default()
         );
 
+        let mut effects_unavailable = false;
         let effect_list = if segment.is_some() {
             vec![]
         } else {
@@ -199,14 +203,8 @@ impl DeviceLight {
                         Ok(scenes) => scenes,
                         Err(err) => {
                             log::error!("Unable to list scenes for {device}: {err:#}");
-                            let cached = device.cached_scene_names();
-                            // An appliance nightlight without cached scenes
-                            // reports the failure, so the enumerator keeps the
-                            // published light instead of wiping its effects.
-                            if cached.is_empty() && device.device_type() != DeviceType::Light {
-                                return Err(err.context("scene list unavailable"));
-                            }
-                            cached
+                            effects_unavailable = true;
+                            vec![]
                         }
                     }
                 };
@@ -301,6 +299,7 @@ impl DeviceLight {
             },
             device_id: device.id.to_string(),
             state: state.clone(),
+            effects_unavailable,
         })
     }
 }
