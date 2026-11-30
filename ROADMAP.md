@@ -18,6 +18,13 @@ User-visible problems with a workaround where one exists.
   scene select is removed from Home Assistant until scenes load again, which loses any
   customisation of that entity. The fix is to tell a failed scene lookup apart from a
   device that has no scenes.
+- When an H7124 is switched off outside the bridge, AWS IoT reports the master power but
+  not the nightlight, so the nightlight keeps its last cloud state and scene until the
+  next cloud poll. On models whose master power also switches the nightlight, an IoT
+  power change should mark the nightlight off or trigger an early poll.
+- A work-mode number whose listed values have a gap still offers the missing value,
+  which the bridge refuses with only a log line. Such modes would fit a select better
+  than a slider.
 - With `disable_effects` set, or an `allowed_effects` list that leaves out every Music
   effect, the Music Sensitivity slider still appears although no music effect can be
   picked from the effect list. The entity should follow the resolved effect list, keeping

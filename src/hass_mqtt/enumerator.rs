@@ -217,11 +217,21 @@ async fn enumerate_device_entities(
     }
 
     if d.supports_rgb() || d.get_color_temperature_range().is_some() || d.supports_brightness() {
-        entities.add(if fetch_scenes {
-            DeviceLight::for_device(d, state, None).await?
+        let light = if fetch_scenes {
+            DeviceLight::for_device(d, state, None).await
         } else {
-            DeviceLight::for_device_with_scene_fetch(d, state, None, false).await?
-        });
+            DeviceLight::for_device_with_scene_fetch(d, state, None, false).await
+        };
+        match light {
+            Ok(light) => entities.add(light),
+            // An appliance nightlight whose scene list is unavailable keeps
+            // its published config until the lookup succeeds.
+            Err(err) if d.device_type() != DeviceType::Light => {
+                entities.mark_incomplete();
+                log::warn!("Nightlight for {d} is not refreshed: {err:#}");
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     // A fan or purifier gets a native `fan.*` entity. Additive: the switch,
@@ -355,6 +365,14 @@ mod test {
         let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
         fixture.fail_platform_refresh().await;
         fixture.info.device_type = DeviceType::AirPurifier;
+        // An RGB nightlight, whose effect list comes from the same lookup.
+        fixture.info.capabilities.push(DeviceCapability {
+            kind: crate::platform_api::DeviceCapabilityKind::ColorSetting,
+            instance: "colorRgb".to_string(),
+            parameters: None,
+            alarm_type: None,
+            event_state: None,
+        });
         let state: StateHandle = Arc::new(State::new());
         state.set_platform_client(fixture.client.clone()).await;
         let device = {
@@ -372,7 +390,15 @@ mod test {
         assert!(entities.len() > 0, "the device keeps its other entities");
         assert!(
             !entities.is_complete(),
-            "the published scene select must not be removed"
+            "the published scene select and nightlight must not be removed"
+        );
+        // The nightlight is left out rather than republished with no effects.
+        let payloads = entities.discovery_payloads().unwrap();
+        assert!(
+            !payloads
+                .iter()
+                .any(|payload| payload.get("supported_color_modes").is_some()),
+            "no light config with an emptied effect list goes out"
         );
     }
 

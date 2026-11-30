@@ -199,7 +199,14 @@ impl DeviceLight {
                         Ok(scenes) => scenes,
                         Err(err) => {
                             log::error!("Unable to list scenes for {device}: {err:#}");
-                            vec![]
+                            let cached = device.cached_scene_names();
+                            // An appliance nightlight without cached scenes
+                            // reports the failure, so the enumerator keeps the
+                            // published light instead of wiping its effects.
+                            if cached.is_empty() && device.device_type() != DeviceType::Light {
+                                return Err(err.context("scene list unavailable"));
+                            }
+                            cached
                         }
                     }
                 };
