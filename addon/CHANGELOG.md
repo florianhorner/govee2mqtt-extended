@@ -19,7 +19,8 @@ anything is sent.
   shows in Home Assistant. Other device and topic combinations are ignored, and the
   add-on log names the refused topic. Target temperature still accepts either °C or °F.
   If the bridge cannot work out all of a device's controls, it passes the command on as
-  before, and the scene select accepts commands while its scene list is reloading.
+  before. The scene select of a device that lists scenes or modes accepts commands while
+  its scene list is reloading.
 - Entity IDs and command topics stay the same. No configuration changes are needed.
 
 ### Fixes

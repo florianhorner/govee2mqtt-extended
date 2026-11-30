@@ -855,10 +855,17 @@ impl State {
         // No platform names available — fall back to the undocumented catalog wholesale
         // (preserves its real category groupings, icons, and hints). A failed lookup
         // is an error, not an empty catalog: an empty list would remove a published
-        // scene select and empty the nightlight's effects.
-        let categories = GoveeUndocumentedApi::get_scenes_for_device(&device.sku)
-            .await
-            .context("fallback scene lookup")?;
+        // scene select and empty the nightlight's effects. A device without a scene
+        // or mode capability has nothing to lose, and an error would keep its list
+        // incomplete for good.
+        let categories = match GoveeUndocumentedApi::get_scenes_for_device(&device.sku).await {
+            Ok(categories) => categories,
+            Err(err) if !device.may_have_scenes() => {
+                log::debug!("No fallback scenes for {device}: {err:#}");
+                vec![]
+            }
+            Err(err) => return Err(err.context("fallback scene lookup")),
+        };
         let mut result = vec![];
         for cat in categories {
             let mut scenes = vec![];

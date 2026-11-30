@@ -88,6 +88,9 @@ pub(crate) trait DiscoveryPublisher: Send + Sync {
 
 type DeviceDiscoveryCache = Arc<Mutex<BTreeMap<String, Value>>>;
 
+/// Cache key marking a published config as degraded (a state-only entity).
+const DEGRADED_KEY: &str = "__degraded";
+
 #[derive(Default)]
 pub(crate) struct DiscoveryRegistry {
     by_device: Mutex<HashMap<String, DeviceDiscoveryCache>>,
@@ -126,6 +129,16 @@ impl DiscoveryRegistry {
             .entry(device_id.to_string())
             .or_default()
             .clone()
+    }
+
+    /// Mark every published config of a device stale, so the next pass that
+    /// lists it resends it. A forced registration calls this before its
+    /// enumeration, which can fail after Home Assistant lost the configs.
+    pub(crate) async fn mark_stale(&self, device_id: &str) {
+        let cache = self.cache_for(device_id).await;
+        for payload in cache.lock().await.values_mut() {
+            *payload = Value::Null;
+        }
     }
 
     /// Publish changed discovery and remove topics that are no longer listed.
@@ -206,8 +219,16 @@ impl DiscoveryRegistry {
             }
             for (entity, config, degraded) in entries {
                 let topic = config.topic(&prefix);
+                // A degraded config is sent where Home Assistant may lack it:
+                // never published, or stale after a forced pass. A full
+                // config already published keeps its effects.
                 let stale = if degraded {
-                    !previous.contains_key(&topic)
+                    match previous.get(&topic) {
+                        None | Some(Value::Null) => true,
+                        Some(cached) => cached
+                            .get(DEGRADED_KEY)
+                            .is_some_and(|d| d != &config.payload),
+                    }
                 } else {
                     previous.get(&topic) != Some(&config.payload)
                 };
@@ -215,8 +236,10 @@ impl DiscoveryRegistry {
                     publisher
                         .publish_discovery(entity.as_ref(), state, force)
                         .await?;
+                    // A degraded config is recorded as such, so it is never
+                    // mistaken for the full one and is resent when it changes.
                     let cached = if degraded {
-                        Value::Null
+                        serde_json::json!({ DEGRADED_KEY: config.payload })
                     } else {
                         config.payload
                     };
@@ -647,6 +670,73 @@ mod test {
                 false
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn a_device_marked_stale_resends_its_configs_on_the_next_pass() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let list = entities(&[("service", json!({"a": 1}))]);
+        registry
+            .refresh(&list, &state, &recorder, true, None)
+            .await
+            .unwrap();
+        // A forced registration whose enumeration failed after Home
+        // Assistant restarted.
+        registry.mark_stale("gv2mqtt-fixture").await;
+        registry
+            .refresh(&list, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_degraded_entity_is_resent_after_a_failed_forced_pass() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let full = entities(&[("service", json!({"a": 1})), ("light", json!({"fx": [1]}))]);
+        registry
+            .refresh(&full, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        let mut degraded = entities(&[("service", json!({"a": 1}))]);
+        degraded.add_state_only(ConfigEntity(DiscoveryConfig {
+            integration: "fan",
+            unique_id: "light".to_string(),
+            device_id: "gv2mqtt-fixture".to_string(),
+            payload: json!({"fx": []}),
+        }));
+        recorder.fail_next.store(true, Ordering::SeqCst);
+        assert!(registry
+            .refresh(&degraded, &state, &recorder, true, None)
+            .await
+            .is_err());
+        let before = recorder.events.lock().await.len();
+        registry
+            .refresh(&degraded, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert!(recorder.events.lock().await[before..]
+            .iter()
+            .any(|event| event.0 == "homeassistant/fan/light/config"));
+
+        // A changed degraded config, a renamed device for example, is sent.
+        let before = recorder.events.lock().await.len();
+        let mut renamed = entities(&[("service", json!({"a": 1}))]);
+        renamed.add_state_only(ConfigEntity(DiscoveryConfig {
+            integration: "fan",
+            unique_id: "light".to_string(),
+            device_id: "gv2mqtt-fixture".to_string(),
+            payload: json!({"fx": [], "name": "new"}),
+        }));
+        registry
+            .refresh(&renamed, &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), before + 1);
     }
 
     #[tokio::test]

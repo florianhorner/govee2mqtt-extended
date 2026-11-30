@@ -484,6 +484,33 @@ mod test {
     }
 
     #[tokio::test]
+    async fn failed_fallback_lookup_for_a_scene_less_appliance_keeps_the_list_complete() {
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_undoc_lookup().await;
+        fixture.info.device_type = DeviceType::AirPurifier;
+        fixture.info.capabilities.clear();
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+        assert!(!device.may_have_scenes());
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert!(
+            entities.is_complete(),
+            "a device without scenes must not block removal for good"
+        );
+    }
+
+    #[tokio::test]
     async fn a_malformed_work_mode_marks_the_list_incomplete() {
         let device = h7124_with_malformed_work_mode(DeviceType::Heater);
         let state: StateHandle = Arc::new(State::new());

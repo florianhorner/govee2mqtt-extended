@@ -2,7 +2,8 @@ use crate::ble::NotifyHumidifierNightlightParams;
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
 use crate::platform_api::{
-    DeviceCapability, DeviceCapabilityState, DeviceType, HttpDeviceInfo, HttpDeviceState,
+    DeviceCapability, DeviceCapabilityKind, DeviceCapabilityState, DeviceType, HttpDeviceInfo,
+    HttpDeviceState,
 };
 use crate::service::quirks::{resolve_quirk, Quirk, BULB};
 use crate::service::state::SceneCatalogCache;
@@ -714,6 +715,21 @@ impl Device {
         }
 
         false
+    }
+
+    /// Whether the device can have scenes: it lists a scene or mode
+    /// capability, or its Platform metadata is unknown.
+    pub fn may_have_scenes(&self) -> bool {
+        self.http_device_info.as_ref().is_none_or(|info| {
+            info.capabilities.iter().any(|cap| {
+                matches!(
+                    cap.kind,
+                    DeviceCapabilityKind::DynamicScene
+                        | DeviceCapabilityKind::DynamicSetting
+                        | DeviceCapabilityKind::Mode
+                )
+            })
+        })
     }
 
     pub fn supports_rgb(&self) -> bool {

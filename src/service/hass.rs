@@ -19,7 +19,7 @@ use crate::hass_mqtt::number::mqtt_number_command;
 use crate::hass_mqtt::select::mqtt_set_mode_scene;
 use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
-use crate::platform_api::{from_json, DeviceCapabilityKind, DeviceType};
+use crate::platform_api::{from_json, DeviceType};
 use crate::service::device::Device as ServiceDevice;
 use crate::service::state::StateHandle;
 use crate::temperature::TemperatureScale;
@@ -188,16 +188,7 @@ async fn ensure_entity_command_is_advertised(
     let scene_select_cold = device.device_type() != DeviceType::Light
         && device.cached_scene_names().is_empty()
         && canonical == SET_MODE_SCENE_ROUTE.replace(":id", &device_id)
-        && device.http_device_info.as_ref().is_none_or(|info| {
-            info.capabilities.iter().any(|cap| {
-                matches!(
-                    cap.kind,
-                    DeviceCapabilityKind::DynamicScene
-                        | DeviceCapabilityKind::DynamicSetting
-                        | DeviceCapabilityKind::Mode
-                )
-            })
-        });
+        && device.may_have_scenes();
     anyhow::ensure!(
         advertised || scene_select_cold,
         "device does not advertise MQTT command {topic}"
@@ -433,11 +424,12 @@ impl DiscoveryPublisher for HassClient {
     ) -> anyhow::Result<()> {
         if registration {
             entity.publish_config(state, self).await?;
-            // Avoid flooding Home Assistant during a full registration sweep.
-            tokio::time::sleep(Duration::from_millis(100)).await;
         } else {
             entity.discovery_config()?.publish(state, self).await?;
         }
+        // Avoid flooding Home Assistant, and give it time to subscribe to a
+        // new entity's state topic before its state goes out.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         Ok(())
     }
 
@@ -565,6 +557,12 @@ impl HassClient {
         let Some(device) = current else {
             return Ok(0);
         };
+        if force {
+            // Home Assistant may have lost every config. Mark them stale
+            // first, so a failed enumeration cannot leave them unsent once
+            // the device enumerates again.
+            self.discovery.mark_stale(&identifier).await;
+        }
         let mut entities = EntityList::new();
         enumerate_entities_for_device(&device, state, &mut entities).await?;
         let refreshed = self
