@@ -171,6 +171,12 @@ async fn ensure_entity_command_is_advertised(
         log::warn!("Cannot check which controls {device} offers, passing {topic} on: {err:#}");
         return Ok(());
     }
+    // An incomplete list skipped a control that Home Assistant keeps, so a
+    // missing topic is not proof that the device lacks it.
+    if !entities.is_complete() {
+        log::debug!("Controls of {device} are incomplete, passing {topic} on");
+        return Ok(());
+    }
     let advertised = entities.command_topics()?.into_iter().any(|advertised| {
         canonical_entity_command_topic(&advertised, &device_id).as_deref()
             == Some(canonical.as_str())
@@ -1470,6 +1476,34 @@ mod tests {
                     }],
                 }],
             });
+        ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_passes_a_kept_number_whose_bounds_were_skipped() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        let mut info = device.http_device_info.clone().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        json["parameters"]["fields"][1]["options"][0]["options"] = serde_json::json!([
+            {"name": "Low", "value": 16_777_217},
+            {"name": "High", "value": 16_777_219}
+        ]);
+        *cap = serde_json::from_value(json).unwrap();
+        state
+            .device_mut(&info.sku, &info.device)
+            .await
+            .set_http_device_info(info);
+        let topic = format!(
+            "gv2mqtt/number/{}/command/gearmode/1",
+            topic_safe_id(&device)
+        );
         ensure_entity_command_is_advertised(&state, &topic)
             .await
             .unwrap();

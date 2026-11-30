@@ -173,18 +173,17 @@ impl DiscoveryRegistry {
                 .or_default()
                 .push((entity, config, false));
         }
-        if force {
-            // Home Assistant may have lost a state-only entity's config, for
-            // example after a restart. Announce the degraded config so the
-            // entity exists, and keep it stale so the full config is sent
-            // once its lookup succeeds.
-            for entity in &entities.state_only {
-                let config = entity.discovery_config()?;
-                grouped
-                    .entry(config.device_id.clone())
-                    .or_default()
-                    .push((entity, config, true));
-            }
+        // Home Assistant may not have a state-only entity's config: it lost
+        // it in a restart (a forced pass), or it never saw the entity (no
+        // cache entry). Announce the degraded config so the entity exists,
+        // and keep it stale so the full config is sent once its lookup
+        // succeeds.
+        for entity in &entities.state_only {
+            let config = entity.discovery_config()?;
+            grouped
+                .entry(config.device_id.clone())
+                .or_default()
+                .push((entity, config, true));
         }
 
         for (device_id, entries) in grouped {
@@ -207,7 +206,12 @@ impl DiscoveryRegistry {
             }
             for (entity, config, degraded) in entries {
                 let topic = config.topic(&prefix);
-                if force || previous.get(&topic) != Some(&config.payload) {
+                let stale = if degraded {
+                    !previous.contains_key(&topic)
+                } else {
+                    previous.get(&topic) != Some(&config.payload)
+                };
+                if force || stale {
                     publisher
                         .publish_discovery(entity.as_ref(), state, force)
                         .await?;
@@ -272,7 +276,8 @@ impl EntityList {
 
     /// Publish this entity's state but keep its previously published
     /// discovery config, and mark the list incomplete so it is not removed.
-    /// A forced registration still announces this config, marked stale.
+    /// A forced registration, or a pass for an entity never announced,
+    /// still sends this config, marked stale.
     pub fn add_state_only<E: EntityInstance + Send + Sync + 'static>(&mut self, e: E) {
         self.state_only.push(Arc::new(e));
         self.incomplete = true;
@@ -613,6 +618,34 @@ mod test {
                 json!({"fx": [1]}),
                 false
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_state_only_entity_home_assistant_never_saw_is_announced_once() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let mut list = EntityList::new();
+        list.add_state_only(ConfigEntity(DiscoveryConfig {
+            integration: "fan",
+            unique_id: "light".to_string(),
+            device_id: "gv2mqtt-fixture".to_string(),
+            payload: json!({"fx": []}),
+        }));
+        for _ in 0..2 {
+            registry
+                .refresh(&list, &state, &recorder, false, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            *recorder.events.lock().await,
+            [(
+                "homeassistant/fan/light/config".to_string(),
+                json!({"fx": []}),
+                false
+            )]
         );
     }
 
