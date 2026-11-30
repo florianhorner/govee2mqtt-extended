@@ -853,46 +853,44 @@ impl State {
         }
 
         // No platform names available — fall back to the undocumented catalog wholesale
-        // (preserves its real category groupings, icons, and hints).
-        if let Ok(categories) = GoveeUndocumentedApi::get_scenes_for_device(&device.sku).await {
-            let mut result = vec![];
-            for cat in categories {
-                let mut scenes = vec![];
-                for scene in cat.scenes {
-                    // Same validity filter as device_list_scenes():
-                    // include only if at least one LightEffectEntry has scene_code != 0
-                    let valid = scene
-                        .light_effects
-                        .iter()
-                        .any(|effect| effect.scene_code != 0);
-                    if valid {
-                        scenes.push(SceneCatalogEntry {
-                            name: scene.scene_name,
-                            icon_urls: scene.icon_urls,
-                            hint: if scene.scenes_hint.is_empty() {
-                                None
-                            } else {
-                                Some(scene.scenes_hint)
-                            },
-                        });
-                    }
-                }
-                if !scenes.is_empty() {
-                    result.push(SceneCatalogCategory {
-                        name: cat.category_name,
-                        scenes,
+        // (preserves its real category groupings, icons, and hints). A failed lookup
+        // is an error, not an empty catalog: an empty list would remove a published
+        // scene select and empty the nightlight's effects.
+        let categories = GoveeUndocumentedApi::get_scenes_for_device(&device.sku)
+            .await
+            .context("fallback scene lookup")?;
+        let mut result = vec![];
+        for cat in categories {
+            let mut scenes = vec![];
+            for scene in cat.scenes {
+                // Same validity filter as device_list_scenes():
+                // include only if at least one LightEffectEntry has scene_code != 0
+                let valid = scene
+                    .light_effects
+                    .iter()
+                    .any(|effect| effect.scene_code != 0);
+                if valid {
+                    scenes.push(SceneCatalogEntry {
+                        name: scene.scene_name,
+                        icon_urls: scene.icon_urls,
+                        hint: if scene.scenes_hint.is_empty() {
+                            None
+                        } else {
+                            Some(scene.scenes_hint)
+                        },
                     });
                 }
             }
-            return Ok(SceneCatalogCache {
-                platform_signature,
-                categories: result,
-            });
+            if !scenes.is_empty() {
+                result.push(SceneCatalogCategory {
+                    name: cat.category_name,
+                    scenes,
+                });
+            }
         }
-
         Ok(SceneCatalogCache {
             platform_signature,
-            categories: vec![],
+            categories: result,
         })
     }
 

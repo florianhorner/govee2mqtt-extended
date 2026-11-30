@@ -171,7 +171,20 @@ impl DiscoveryRegistry {
             grouped
                 .entry(config.device_id.clone())
                 .or_default()
-                .push((entity, config));
+                .push((entity, config, false));
+        }
+        if force {
+            // Home Assistant may have lost a state-only entity's config, for
+            // example after a restart. Announce the degraded config so the
+            // entity exists, and keep it stale so the full config is sent
+            // once its lookup succeeds.
+            for entity in &entities.state_only {
+                let config = entity.discovery_config()?;
+                grouped
+                    .entry(config.device_id.clone())
+                    .or_default()
+                    .push((entity, config, true));
+            }
         }
 
         for (device_id, entries) in grouped {
@@ -181,7 +194,7 @@ impl DiscoveryRegistry {
             let mut previous = device_cache.lock().await;
             let desired: HashSet<_> = entries
                 .iter()
-                .map(|(_, config)| config.topic(&prefix))
+                .map(|(_, config, _)| config.topic(&prefix))
                 .collect();
             if force {
                 // A forced registration re-announces everything. Until each
@@ -192,13 +205,18 @@ impl DiscoveryRegistry {
                     *payload = Value::Null;
                 }
             }
-            for (entity, config) in entries {
+            for (entity, config, degraded) in entries {
                 let topic = config.topic(&prefix);
                 if force || previous.get(&topic) != Some(&config.payload) {
                     publisher
                         .publish_discovery(entity.as_ref(), state, force)
                         .await?;
-                    previous.insert(topic, config.payload);
+                    let cached = if degraded {
+                        Value::Null
+                    } else {
+                        config.payload
+                    };
+                    previous.insert(topic, cached);
                 }
             }
             if !remove_missing {
@@ -254,6 +272,7 @@ impl EntityList {
 
     /// Publish this entity's state but keep its previously published
     /// discovery config, and mark the list incomplete so it is not removed.
+    /// A forced registration still announces this config, marked stale.
     pub fn add_state_only<E: EntityInstance + Send + Sync + 'static>(&mut self, e: E) {
         self.state_only.push(Arc::new(e));
         self.incomplete = true;
@@ -572,12 +591,17 @@ mod test {
         assert_eq!(recorder.events.lock().await.len(), published);
 
         // Home Assistant restarts while the lookup still fails: the forced
-        // registration cannot re-announce the light, so once scenes load
-        // again its unchanged config has to be sent.
+        // registration announces the light without effects, so it does not
+        // go missing, and once scenes load again the full config is sent.
         registry
             .refresh(&partial, &state, &recorder, true, None)
             .await
             .unwrap();
+        assert!(recorder.events.lock().await.contains(&(
+            "homeassistant/fan/light/config".to_string(),
+            json!({"fx": []}),
+            true
+        )));
         registry
             .refresh(&original, &state, &recorder, false, None)
             .await

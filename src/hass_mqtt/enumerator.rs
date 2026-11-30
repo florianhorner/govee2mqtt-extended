@@ -225,6 +225,7 @@ async fn enumerate_device_entities(
         let light = light?;
         // An appliance nightlight whose scene list is unavailable keeps its
         // published config, effects included, but still reports its state.
+        // A forced registration announces it without effects.
         // Lights keep the earlier behaviour of an empty effect list.
         if light.effects_unavailable && d.device_type() != DeviceType::Light {
             entities.add_state_only(light);
@@ -405,6 +406,69 @@ mod test {
                 .any(|payload| payload.get("supported_color_modes").is_some()),
             "no light config with an emptied effect list goes out"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_fallback_scene_lookup_keeps_the_scene_select() {
+        // No nightlight, so only the scene select can mark the list
+        // incomplete. The Platform API lists no names and the fallback
+        // lookup fails.
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_undoc_lookup().await;
+        fixture.info.device_type = DeviceType::AirPurifier;
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("a scene lookup failure must not fail the device");
+        assert_eq!(entities.state_only_len(), 0);
+        assert!(
+            !entities.is_complete(),
+            "the published scene select must not be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_work_mode_marks_the_list_incomplete() {
+        let device = h7124_with_malformed_work_mode(DeviceType::Heater);
+        let state: StateHandle = Arc::new(State::new());
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert!(
+            !entities.is_complete(),
+            "published work-mode entities must survive a parse failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_is_not_controllable_keeps_its_published_entities() {
+        let device = device_with_capabilities("H6102", vec![]);
+        assert!(!device.is_controllable());
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert_eq!(entities.len(), 0);
+        assert!(!entities.is_complete());
     }
 
     fn music_mode_capability(instance: &str) -> DeviceCapability {

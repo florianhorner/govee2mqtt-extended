@@ -1881,6 +1881,17 @@ pub(crate) mod test {
                 .await;
             assert!(result.is_err(), "seed a cached upstream failure");
         }
+
+        pub(crate) async fn fail_undoc_lookup(&self) {
+            let key = format!("scenes-{}", self.info.sku);
+            crate::cache::invalidate_key("undoc-api", &key).expect("replace fixture key");
+            let result = cache_get::<Vec<crate::undoc_api::LightEffectCategory>, _>(
+                Self::options("undoc-api", &key),
+                async { anyhow::bail!("scene catalog fixture fallback failure") },
+            )
+            .await;
+            assert!(result.is_err(), "seed a cached fallback failure");
+        }
     }
 
     impl Drop for SceneCatalogFixture {

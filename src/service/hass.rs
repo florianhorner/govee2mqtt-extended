@@ -165,12 +165,26 @@ async fn ensure_entity_command_is_advertised(
     let canonical = canonical_entity_command_topic(topic, &device_id)
         .context("entity command route could not be normalized")?;
     let mut entities = EntityList::new();
-    enumerate_command_entities_for_device(&device, state, &mut entities).await?;
+    if let Err(err) = enumerate_command_entities_for_device(&device, state, &mut entities).await {
+        // One malformed capability must not block every control of the
+        // device, power included; the handlers still validate their input.
+        log::warn!("Cannot check which controls {device} offers, passing {topic} on: {err:#}");
+        return Ok(());
+    }
     let advertised = entities.command_topics()?.into_iter().any(|advertised| {
         canonical_entity_command_topic(&advertised, &device_id).as_deref()
             == Some(canonical.as_str())
     });
-    anyhow::ensure!(advertised, "device does not advertise MQTT command {topic}");
+    // The gate sees only cached scene names, which a purge or a failed
+    // lookup empties while Home Assistant still shows the select. Govee
+    // rejects a scene name the device does not have.
+    let scene_select_cold = device.device_type() != DeviceType::Light
+        && device.cached_scene_names().is_empty()
+        && canonical == SET_MODE_SCENE_ROUTE.replace(":id", &device_id);
+    anyhow::ensure!(
+        advertised || scene_select_cold,
+        "device does not advertise MQTT command {topic}"
+    );
     Ok(())
 }
 
@@ -1379,6 +1393,75 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_passes_power_on_when_an_unrelated_capability_is_malformed() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        {
+            let mut current = state.device_mut(&device.sku, &device.id).await;
+            current
+                .http_device_info
+                .as_mut()
+                .unwrap()
+                .capabilities
+                .push(DeviceCapability {
+                    kind: crate::platform_api::DeviceCapabilityKind::TemperatureSetting,
+                    instance: "targetTemperature".to_string(),
+                    parameters: Some(crate::platform_api::DeviceParameters::Struct {
+                        fields: vec![],
+                    }),
+                    alarm_type: None,
+                    event_state: None,
+                });
+        }
+        let current = state.device_by_id(&device.id).await.unwrap();
+        let mut entities = EntityList::new();
+        assert!(
+            enumerate_command_entities_for_device(&current, &state, &mut entities)
+                .await
+                .is_err(),
+            "the fixture must break enumeration"
+        );
+        ensure_entity_command_is_advertised(
+            &state,
+            &format!(
+                "gv2mqtt/switch/{}/command/powerSwitch",
+                topic_safe_id(&device)
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_accepts_the_scene_select_with_or_without_cached_scenes() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        let topic = format!("gv2mqtt/{}/set-mode-scene", topic_safe_id(&device));
+        // After a purge or a failed lookup Home Assistant still shows the
+        // select, but the gate has no scene names.
+        assert!(device.cached_scene_names().is_empty());
+        ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap();
+
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(crate::service::state::SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![crate::service::state::SceneCatalogCategory {
+                    name: "All".to_string(),
+                    scenes: vec![crate::service::state::SceneCatalogEntry {
+                        name: "Aurora".to_string(),
+                        icon_urls: vec![],
+                        hint: None,
+                    }],
+                }],
+            });
+        ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

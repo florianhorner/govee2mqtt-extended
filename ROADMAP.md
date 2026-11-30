@@ -13,17 +13,16 @@ User-visible problems with a workaround where one exists.
   that disappear while the add-on is stopped stay in Home Assistant and have to be
   deleted there. The fix is to keep the list of published configs across restarts and
   clear the ones the bridge no longer creates.
-- When the Platform API returns no scene names, a device's scene list comes from the
-  undocumented API. If that lookup also fails, for example after a cache purge, the
-  scene select is removed from Home Assistant until scenes load again, which loses any
-  customisation of that entity, and an appliance nightlight loses its effect list for
-  that time. The fix is to tell a failed scene lookup apart from a
-  device that has no scenes.
-- If the scene lookup fails while the add-on starts or Home Assistant restarts, an
-  appliance nightlight and the scene select are not announced until scenes load again.
-  One-click scenes whose lookup fails then are only announced again at the next
-  registration, because nothing refreshes them in between. The fix is to keep the last
-  published configs and resend them on registration.
+- If the scene lookup fails while the add-on starts or Home Assistant restarts, the scene
+  select is not announced until scenes load again, and an appliance nightlight is
+  announced without effects for that time. One-click scenes whose lookup fails then are
+  only announced again at the next registration (Purge Caches or a restart), because
+  nothing refreshes them in between. The fix is to keep the last published configs and
+  resend them on registration.
+- A control missing from one Govee device list is removed from Home Assistant at once,
+  which loses its customisations if Govee only left it out by mistake. The fix is to
+  remove a config only after it has been missing from two device-list refreshes in a
+  row.
 - When an H7124 is switched off outside the bridge, AWS IoT reports the master power but
   not the nightlight, so the nightlight keeps its last cloud state and scene until the
   next cloud poll. On models whose master power also switches the nightlight, an IoT
