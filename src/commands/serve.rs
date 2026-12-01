@@ -133,38 +133,58 @@ async fn enumerate_devices_via_platform_api(
 
     log::info!("Querying platform API for device list");
     let list = client.get_device_list().await?;
-    update_platform_devices(&state, list.devices, list.fetched_at_ms, |device_id| {
-        let state = state.clone();
-        async move { state.notify_of_state_change(&device_id).await }
-    })
+    update_platform_devices(
+        &state,
+        list.devices,
+        list.fetched_at_ms,
+        |device_id| {
+            let state = state.clone();
+            async move {
+                match state.get_hass_client().await {
+                    Some(hass) => hass.has_pending_removal(&device_id).await,
+                    None => false,
+                }
+            }
+        },
+        |device_id| {
+            let state = state.clone();
+            async move { state.notify_of_state_change(&device_id).await }
+        },
+    )
     .await;
     Ok(())
 }
 
-async fn update_platform_devices<F, Fut>(
+async fn update_platform_devices<P, PFut, F, Fut>(
     state: &StateHandle,
     devices: Vec<HttpDeviceInfo>,
     fetched_at_ms: u64,
+    mut has_pending_removal: P,
     mut notify: F,
 ) where
+    P: FnMut(String) -> PFut,
+    PFut: std::future::Future<Output = bool>,
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
     let mut changed = Vec::with_capacity(devices.len());
     for info in devices {
         let device_id = info.device.clone();
-        let unchanged = {
+        let (unchanged, new_fetch) = {
             let mut device = state.device_mut(&info.sku, &info.device).await;
             let previous = device
                 .http_device_info
                 .as_ref()
                 .and_then(|old| serde_json::to_value(old).ok());
             let unchanged = previous.is_some() && previous == serde_json::to_value(&info).ok();
+            let new_fetch = device.http_device_list_fetched_at_ms != Some(fetched_at_ms);
             device.set_http_device_info(info);
             device.http_device_list_fetched_at_ms = Some(fetched_at_ms);
-            unchanged
+            (unchanged, new_fetch)
         };
-        if !unchanged {
+        // An unchanged list from a new fetch is the second list that can
+        // confirm a pending removal, so it refreshes discovery as well.
+        if !unchanged || (new_fetch && has_pending_removal(device_id.clone()).await) {
             changed.push(device_id);
         }
     }
@@ -440,7 +460,7 @@ mod test {
         second.device = "second-metadata-fixture".to_string();
         let state = Arc::new(crate::service::state::State::new());
         let notified = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        update_platform_devices(&state, vec![first, second], 1, |id| {
+        update_platform_devices(&state, vec![first, second], 1, no_pending, |id| {
             let state = state.clone();
             let notified = notified.clone();
             async move {
@@ -466,6 +486,35 @@ mod test {
         );
     }
 
+    async fn no_pending(_: String) -> bool {
+        false
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_list_refreshes_a_device_with_a_pending_removal() {
+        let info = purifier().http_device_info.unwrap();
+        let state = Arc::new(crate::service::state::State::new());
+        let notified = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let notify = |id: String| {
+            let notified = notified.clone();
+            async move {
+                notified.lock().await.push(id);
+                Ok(())
+            }
+        };
+        let pending = |_: String| async { true };
+        update_platform_devices(&state, vec![info.clone()], 1, pending, notify).await;
+        update_platform_devices(&state, vec![info.clone()], 2, pending, notify).await;
+        assert_eq!(
+            notified.lock().await.len(),
+            2,
+            "a new fetch can confirm the removal"
+        );
+        // A cached copy keeps its fetch time and cannot confirm anything.
+        update_platform_devices(&state, vec![info], 2, pending, notify).await;
+        assert_eq!(notified.lock().await.len(), 2, "the same fetch again");
+    }
+
     #[tokio::test]
     async fn an_unchanged_device_list_refreshes_no_discovery() {
         let info = purifier().http_device_info.unwrap();
@@ -478,8 +527,8 @@ mod test {
                 Ok(())
             }
         };
-        update_platform_devices(&state, vec![info.clone()], 1, notify).await;
-        update_platform_devices(&state, vec![info.clone()], 2, notify).await;
+        update_platform_devices(&state, vec![info.clone()], 1, no_pending, notify).await;
+        update_platform_devices(&state, vec![info.clone()], 2, no_pending, notify).await;
         assert_eq!(
             notified.lock().await.len(),
             1,
@@ -497,7 +546,7 @@ mod test {
 
         let mut renamed = info;
         renamed.device_name = "Renamed purifier".to_string();
-        update_platform_devices(&state, vec![renamed], 3, notify).await;
+        update_platform_devices(&state, vec![renamed], 3, no_pending, notify).await;
         assert_eq!(notified.lock().await.len(), 2, "a changed device refreshes");
     }
 

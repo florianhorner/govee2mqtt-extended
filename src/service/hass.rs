@@ -540,6 +540,13 @@ impl HassClient {
         Ok(())
     }
 
+    /// Whether a published control of this device waits for a later device
+    /// list to confirm its removal.
+    pub async fn has_pending_removal(&self, device_id: &str) -> bool {
+        let identifier = format!("gv2mqtt-{}", topic_safe_device_id(device_id));
+        self.discovery.has_pending_removal(&identifier).await
+    }
+
     async fn publish_device_discovery(
         &self,
         device: &ServiceDevice,
@@ -592,7 +599,11 @@ pub fn topic_safe_string(s: &str) -> String {
 }
 
 pub fn topic_safe_id(device: &ServiceDevice) -> String {
-    let mut id = device.id.to_string();
+    topic_safe_device_id(&device.id)
+}
+
+fn topic_safe_device_id(device_id: &str) -> String {
+    let mut id = device_id.to_string();
     id.retain(|c| c != ':');
     id.retain(|c| c != ' ');
     id

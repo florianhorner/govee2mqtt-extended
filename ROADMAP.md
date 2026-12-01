@@ -10,9 +10,10 @@ are worked on. PRs and ideas are welcome: [open an issue](https://github.com/flo
 User-visible problems with a workaround where one exists.
 
 - The bridge remembers which discovery configs it published only while it runs. Controls
-  that disappear while the add-on is stopped stay in Home Assistant and have to be
-  deleted there. The fix is to keep the list of published configs across restarts and
-  clear the ones the bridge no longer creates.
+  that disappear while the add-on is stopped, or that Govee drops while the add-on waits
+  for a second device list to confirm the removal and the add-on restarts, stay in Home
+  Assistant and have to be deleted there. The fix is to keep the list of published
+  configs across restarts and clear the ones the bridge no longer creates.
 - If the scene lookup fails while the add-on starts or Home Assistant restarts, the scene
   select is not announced until scenes load again, and a light or appliance nightlight
   is announced without effects for that time. One-click scenes whose lookup fails then are

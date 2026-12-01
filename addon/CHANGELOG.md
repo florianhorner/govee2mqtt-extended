@@ -55,13 +55,16 @@ anything is sent.
   one-click scenes are missing until you press Purge Caches or Home Assistant or the
   add-on restarts again.
 - If two Govee device lists in a row leave out a control the device still has, Home
-  Assistant removes that entity with its customisations. The same happens to the scene
-  select when Govee's scene list for a device that has scenes stays empty that long.
-  Devices the Govee API key does not list (LAN-only setups, or email and password
-  without an API key) and one-click scenes are removed after a single list that leaves
-  them out.
+  Assistant removes that entity with its customisations. The scene select of a device
+  that has scenes is removed when Govee's scene list for it comes back empty and is
+  still empty at the next device list, which can be only minutes later. Devices the
+  Govee API key does not list (LAN-only setups, or email and password without an API
+  key) and one-click scenes are removed after a single list that leaves them out.
 - While Govee leaves a control out of its device list, the entity stays in Home
-  Assistant but its commands are refused until Govee lists it again.
+  Assistant but its commands are refused until Govee lists it again. If Home Assistant
+  restarts in that time, the entity shows as unavailable instead. If the add-on
+  restarts in that time, a control Govee really dropped is never removed and has to be
+  deleted in Home Assistant by hand.
 - After a command, a fan, purifier or humidifier card can keep its old value until the
   next regular poll (about 15 minutes) when the cloud has not caught up by the second
   read, a read fails, the first read picks up an unrelated change, or a second command

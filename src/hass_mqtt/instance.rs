@@ -144,6 +144,16 @@ impl DiscoveryRegistry {
         }
     }
 
+    /// Whether a published topic of this device waits for a later device
+    /// list to confirm its removal.
+    pub(crate) async fn has_pending_removal(&self, device_id: &str) -> bool {
+        self.missing_since
+            .lock()
+            .await
+            .get(device_id)
+            .is_some_and(|pending| !pending.is_empty())
+    }
+
     /// Publish changed discovery and remove topics that are no longer listed.
     /// Removal is skipped when enumeration marked the list incomplete (for
     /// example after a failed cloud fetch), so a transient error cannot delete
@@ -219,8 +229,9 @@ impl DiscoveryRegistry {
             if force {
                 // A forced registration re-announces everything. Until each
                 // topic is published again, mark it stale, so a skipped or
-                // failed topic is resent by the next pass that lists it and
-                // removed by the next complete pass that does not.
+                // failed topic is resent by the next pass that lists it, and
+                // a complete pass that does not starts or completes its
+                // removal as below.
                 for payload in previous.values_mut() {
                     *payload = Value::Null;
                 }
@@ -517,12 +528,14 @@ mod test {
                 .await
                 .unwrap();
         }
+        assert!(registry.has_pending_removal("gv2mqtt-fixture").await);
         // Refresh 3 lists it again: nothing was removed or resent.
         registry
             .refresh(&at(full(), 3), &state, &recorder, false, None)
             .await
             .unwrap();
         assert_eq!(recorder.events.lock().await.len(), 2);
+        assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
 
         // Left out of two device lists in a row, it is removed.
         for refresh in [4, 5] {
@@ -545,6 +558,7 @@ mod test {
                 false
             )
         );
+        assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
     }
 
     #[tokio::test]

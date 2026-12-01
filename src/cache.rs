@@ -109,6 +109,23 @@ impl<T> CacheComputeResult<T> {
     }
 }
 
+/// Read a successful cached value, fresh or stale, without fetching or
+/// writing anything.
+pub(crate) fn read_cached_value<T: DeserializeOwned>(
+    cache: &Cache,
+    topic: &str,
+    key: &str,
+) -> Option<T> {
+    let value = cache.topic(topic).ok()?.get(key).ok()??;
+    match serde_json::from_slice::<CacheEntry<T>>(&value.data)
+        .ok()?
+        .result
+    {
+        CacheResult::Ok(v) => Some(v),
+        CacheResult::Err(_) => None,
+    }
+}
+
 pub fn invalidate_key(topic: &str, key: &str) -> anyhow::Result<()> {
     let topic = CACHE.load().topic(topic)?;
     Ok(topic.delete(key)?)
