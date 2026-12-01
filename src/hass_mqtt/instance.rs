@@ -562,6 +562,44 @@ mod test {
     }
 
     #[tokio::test]
+    async fn a_forced_pass_keeps_then_completes_a_pending_removal() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let full = || entities(&[("fan", json!({"a": 1})), ("preset", json!({"b": 2}))]);
+        let without_preset = || entities(&[("fan", json!({"a": 1}))]);
+        let preset_removed = |events: &[(String, Value, bool)]| {
+            events
+                .iter()
+                .any(|(topic, payload, _)| topic.ends_with("/preset/config") && payload.is_null())
+        };
+        registry
+            .refresh(&at(full(), 1), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(&at(without_preset(), 2), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        // Home Assistant restarts before a later list: the forced pass
+        // resends the fan and keeps the preset pending.
+        registry
+            .refresh(&at(without_preset(), 2), &state, &recorder, true, None)
+            .await
+            .unwrap();
+        assert!(!preset_removed(&recorder.events.lock().await));
+        assert!(registry.has_pending_removal("gv2mqtt-fixture").await);
+
+        // A forced pass from a later list completes the removal.
+        registry
+            .refresh(&at(without_preset(), 3), &state, &recorder, true, None)
+            .await
+            .unwrap();
+        assert!(preset_removed(&recorder.events.lock().await));
+        assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
+    }
+
+    #[tokio::test]
     async fn a_failed_pass_that_lists_a_control_again_clears_its_mark() {
         let registry = DiscoveryRegistry::default();
         let recorder = Recorder::default();

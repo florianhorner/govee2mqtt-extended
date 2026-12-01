@@ -56,10 +56,11 @@ anything is sent.
   add-on restarts again.
 - If two Govee device lists in a row leave out a control the device still has, Home
   Assistant removes that entity with its customisations. The scene select of a device
-  that has scenes is removed when Govee's scene list for it comes back empty and is
-  still empty at the next device list, which can be only minutes later. Devices the
-  Govee API key does not list (LAN-only setups, or email and password without an API
-  key) and one-click scenes are removed after a single list that leaves them out.
+  that has scenes is removed at the next device list after Govee's scene list for it
+  comes back empty, which can be seconds later, even if the scene list was not asked
+  again. Devices the Govee API key does not list (LAN-only setups, or email and
+  password without an API key) and one-click scenes are removed after a single list
+  that leaves them out.
 - While Govee leaves a control out of its device list, the entity stays in Home
   Assistant but its commands are refused until Govee lists it again. If Home Assistant
   restarts in that time, the entity shows as unavailable instead. If the add-on
