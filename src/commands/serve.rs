@@ -132,7 +132,8 @@ async fn enumerate_devices_via_platform_api(
     };
 
     log::info!("Querying platform API for device list");
-    update_platform_devices(&state, client.get_devices().await?, |device_id| {
+    let list = client.get_device_list().await?;
+    update_platform_devices(&state, list.devices, list.fetched_at_ms, |device_id| {
         let state = state.clone();
         async move { state.notify_of_state_change(&device_id).await }
     })
@@ -143,6 +144,7 @@ async fn enumerate_devices_via_platform_api(
 async fn update_platform_devices<F, Fut>(
     state: &StateHandle,
     devices: Vec<HttpDeviceInfo>,
+    fetched_at_ms: u64,
     mut notify: F,
 ) where
     F: FnMut(String) -> Fut,
@@ -159,6 +161,7 @@ async fn update_platform_devices<F, Fut>(
                 .and_then(|old| serde_json::to_value(old).ok());
             let unchanged = previous.is_some() && previous == serde_json::to_value(&info).ok();
             device.set_http_device_info(info);
+            device.http_device_list_fetched_at_ms = Some(fetched_at_ms);
             unchanged
         };
         if !unchanged {
@@ -437,7 +440,7 @@ mod test {
         second.device = "second-metadata-fixture".to_string();
         let state = Arc::new(crate::service::state::State::new());
         let notified = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        update_platform_devices(&state, vec![first, second], |id| {
+        update_platform_devices(&state, vec![first, second], 1, |id| {
             let state = state.clone();
             let notified = notified.clone();
             async move {
@@ -475,17 +478,26 @@ mod test {
                 Ok(())
             }
         };
-        update_platform_devices(&state, vec![info.clone()], notify).await;
-        update_platform_devices(&state, vec![info.clone()], notify).await;
+        update_platform_devices(&state, vec![info.clone()], 1, notify).await;
+        update_platform_devices(&state, vec![info.clone()], 2, notify).await;
         assert_eq!(
             notified.lock().await.len(),
             1,
             "the repeat list is unchanged"
         );
+        assert_eq!(
+            state
+                .device_by_id(&info.device)
+                .await
+                .unwrap()
+                .http_device_list_fetched_at_ms,
+            Some(2),
+            "the device records the fetch that last listed it"
+        );
 
         let mut renamed = info;
         renamed.device_name = "Renamed purifier".to_string();
-        update_platform_devices(&state, vec![renamed], notify).await;
+        update_platform_devices(&state, vec![renamed], 3, notify).await;
         assert_eq!(notified.lock().await.len(), 2, "a changed device refreshes");
     }
 

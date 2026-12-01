@@ -95,7 +95,7 @@ const DEGRADED_KEY: &str = "__degraded";
 pub(crate) struct DiscoveryRegistry {
     by_device: Mutex<HashMap<String, DeviceDiscoveryCache>>,
     /// Per device, each published topic a complete list left out, with the
-    /// device-list refresh that first left it out.
+    /// fetch time of the device list that first left it out.
     missing_since: Mutex<HashMap<String, BTreeMap<String, u64>>>,
     refresh_permits: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -211,6 +211,11 @@ impl DiscoveryRegistry {
                 .iter()
                 .map(|(_, config, _)| config.topic(&prefix))
                 .collect();
+            // A topic listed again is no longer pending removal. Cleared
+            // before publishing, so a failed publish cannot keep the mark.
+            if let Some(pending) = self.missing_since.lock().await.get_mut(&device_id) {
+                pending.retain(|topic, _| !desired.contains(topic));
+            }
             if force {
                 // A forced registration re-announces everything. Until each
                 // topic is published again, mark it stale, so a skipped or
@@ -249,28 +254,34 @@ impl DiscoveryRegistry {
                     previous.insert(topic, cached);
                 }
             }
-            // A topic listed again is no longer pending removal.
-            let mut missing_since = self.missing_since.lock().await;
-            let pending = missing_since.entry(device_id.clone()).or_default();
-            pending.retain(|topic, _| !desired.contains(topic) && previous.contains_key(topic));
             if !remove_missing {
                 continue;
             }
-            // Govee can leave a control out of one device list by mistake.
-            // Remove a topic only when a complete list from a later device-list
-            // refresh still leaves it out, so one bad list costs nothing.
-            let refresh = entities.device_list_refresh;
-            let mut removed = vec![];
-            for topic in previous.keys().filter(|topic| !desired.contains(*topic)) {
-                match pending.get(topic) {
-                    Some(&first) if refresh > first => removed.push(topic.clone()),
-                    Some(_) => {}
-                    None => {
-                        pending.insert(topic.clone(), refresh);
+            let unlisted = previous.keys().filter(|topic| !desired.contains(*topic));
+            let removed: Vec<_> = match entities.device_list_refresh {
+                // Lists not built from a Govee device list, such as the
+                // one-click scenes, remove at the first complete pass.
+                None => unlisted.cloned().collect(),
+                // Govee can leave a control out of one device list by
+                // mistake. Remove a topic only when a complete list from a
+                // later fetch still leaves it out, so one bad list costs
+                // nothing.
+                Some(fetched) => {
+                    let mut missing_since = self.missing_since.lock().await;
+                    let pending = missing_since.entry(device_id.clone()).or_default();
+                    let mut removed = vec![];
+                    for topic in unlisted {
+                        match pending.get(topic) {
+                            Some(&first) if fetched > first => removed.push(topic.clone()),
+                            Some(_) => {}
+                            None => {
+                                pending.insert(topic.clone(), fetched);
+                            }
+                        }
                     }
+                    removed
                 }
-            }
-            drop(missing_since);
+            };
             for topic in removed {
                 publisher.remove_discovery(&topic).await?;
                 previous.remove(&topic);
@@ -306,8 +317,9 @@ pub struct EntityList {
     /// refreshed this pass, because it was built from a failed lookup.
     state_only: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
     incomplete: bool,
-    /// The device-list refresh this list was built from.
-    device_list_refresh: u64,
+    /// Fetch time of the Govee device list this list was built from. `None`
+    /// for lists that do not come from one, which remove at once.
+    device_list_refresh: Option<u64>,
 }
 
 impl EntityList {
@@ -317,12 +329,12 @@ impl EntityList {
 
     /// Record which device-list refresh this list was built from, so a
     /// removal waits for a later one.
-    pub fn set_device_list_refresh(&mut self, refresh: u64) {
+    pub fn set_device_list_refresh(&mut self, refresh: Option<u64>) {
         self.device_list_refresh = refresh;
     }
 
     #[cfg(test)]
-    pub fn device_list_refresh(&self) -> u64 {
+    pub fn device_list_refresh(&self) -> Option<u64> {
         self.device_list_refresh
     }
 
@@ -482,7 +494,7 @@ mod test {
 
     /// The list as built after the given device-list refresh.
     fn at(mut list: EntityList, refresh: u64) -> EntityList {
-        list.set_device_list_refresh(refresh);
+        list.set_device_list_refresh(Some(refresh));
         list
     }
 
@@ -533,6 +545,41 @@ mod test {
                 false
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_pass_that_lists_a_control_again_clears_its_mark() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let full = |b: i64| entities(&[("fan", json!({"a": 1})), ("preset", json!({"b": b}))]);
+        let without_preset = || entities(&[("fan", json!({"a": 1}))]);
+        registry
+            .refresh(&at(full(2), 1), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(&at(without_preset(), 2), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        // The list that brings the preset back fails to publish its change.
+        *recorder.fail_id.lock().await = Some("preset".to_string());
+        assert!(registry
+            .refresh(&at(full(3), 3), &state, &recorder, false, None)
+            .await
+            .is_err());
+        *recorder.fail_id.lock().await = None;
+        // One more omission is the first in a row, not the second.
+        registry
+            .refresh(&at(without_preset(), 4), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert!(recorder
+            .events
+            .lock()
+            .await
+            .iter()
+            .all(|event| event.1 != Value::Null));
     }
 
     #[tokio::test]
@@ -667,13 +714,13 @@ mod test {
             .iter()
             .all(|event| event.1 != Value::Null));
 
-        for refresh in [1, 2] {
-            let complete = entities(&[("service", json!({"a": 1}))]);
-            registry
-                .refresh(&at(complete, refresh), &state, &recorder, false, None)
-                .await
-                .unwrap();
-        }
+        // Like the service device's own list, this one does not come from a
+        // Govee device list, so one complete pass removes the scene.
+        let complete = entities(&[("service", json!({"a": 1}))]);
+        registry
+            .refresh(&complete, &state, &recorder, false, None)
+            .await
+            .unwrap();
         let events = recorder.events.lock().await;
         assert_eq!(
             events.last().unwrap(),

@@ -28,9 +28,11 @@ pub struct Device {
 
     pub http_device_info: Option<HttpDeviceInfo>,
     pub last_http_device_update: Option<DateTime<Utc>>,
-    /// How many Platform device lists have reported this device. Discovery
-    /// removes a control only after two of them in a row leave it out.
-    pub http_device_list_refreshes: u64,
+    /// When Govee sent the Platform device list that last reported this
+    /// device (milliseconds since the Unix epoch). Discovery removes a
+    /// control only after two such lists in a row leave it out; a cached
+    /// copy of the same list keeps the same time.
+    pub http_device_list_fetched_at_ms: Option<u64>,
 
     pub http_device_state: Option<HttpDeviceState>,
     pub last_http_device_state_update: Option<DateTime<Utc>>,
@@ -285,7 +287,6 @@ impl Device {
     pub fn set_http_device_info(&mut self, info: HttpDeviceInfo) {
         self.http_device_info.replace(info);
         self.last_http_device_update.replace(Utc::now());
-        self.http_device_list_refreshes += 1;
     }
 
     pub fn set_http_device_state(&mut self, state: HttpDeviceState) {

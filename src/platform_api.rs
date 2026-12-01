@@ -167,10 +167,16 @@ impl GoveeApiClient {
     }
 
     pub async fn get_devices(&self) -> anyhow::Result<Vec<HttpDeviceInfo>> {
+        Ok(self.get_device_list().await?.devices)
+    }
+
+    /// The device list with the time Govee sent it. A cached or stale copy
+    /// keeps the time of the fetch that produced it.
+    pub async fn get_device_list(&self) -> anyhow::Result<DeviceListFetch> {
         cache_get(
             CacheGetOptions {
                 topic: "http-api",
-                key: "device-list",
+                key: "device-list-fetch",
                 soft_ttl: Duration::from_secs(900),
                 hard_ttl: ONE_WEEK,
                 negative_ttl: Duration::from_secs(60),
@@ -179,7 +185,13 @@ impl GoveeApiClient {
             async {
                 let url = self.endpoint("/router/api/v1/user/devices");
                 let resp: GetDevicesResponse = self.get_request_with_json_response(url).await?;
-                Ok(CacheComputeResult::Value(resp.data))
+                let fetched_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis() as u64;
+                Ok(CacheComputeResult::Value(DeviceListFetch {
+                    fetched_at_ms,
+                    devices: resp.data,
+                }))
             },
         )
         .await
@@ -767,6 +779,13 @@ pub struct DeviceCapabilityState {
     pub state: JsonValue,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceListFetch {
+    /// When Govee sent this list, in milliseconds since the Unix epoch.
+    pub fetched_at_ms: u64,
+    pub devices: Vec<HttpDeviceInfo>,
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 struct GetDevicesResponse {
@@ -1320,6 +1339,44 @@ impl GoveeApiClient {
 pub(crate) mod test {
     use super::*;
     use serde::Deserialize;
+
+    #[tokio::test]
+    async fn a_cached_device_list_keeps_the_time_govee_sent_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let received = requests.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                received.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"code":200,"message":"success","data":[]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let client = GoveeApiClient::new_for_test("key", url);
+        let first = client.get_device_list().await.unwrap();
+        let replay = client.get_device_list().await.unwrap();
+        server.abort();
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "the second read is cached"
+        );
+        assert_eq!(
+            replay.fetched_at_ms, first.fetched_at_ms,
+            "a cached copy is not a new device list"
+        );
+    }
 
     #[derive(Debug, Deserialize)]
     #[allow(dead_code)]

@@ -21,9 +21,10 @@ User-visible problems with a workaround where one exists.
   resend them on registration.
 - A control is removed from Home Assistant once two Govee device lists in a row leave
   it out, which still loses its customisations if Govee drops it for longer by mistake.
-  Devices without a Govee cloud device list never have controls removed while the
-  add-on runs. Keeping removed configs for a grace period, or counting LAN discovery
-  as a refresh, would cover both.
+  Devices without an API-key device list, and one-click scenes, are still removed after
+  one list. While a control is pending removal, the command gate refuses it although
+  Home Assistant still shows it; the gate could also accept topics the registry still
+  has published.
 - After a command, a fan, purifier or humidifier card can keep its old value until the
   next regular poll when the cloud lags past the second read, a read fails, the first
   read sees an unrelated change, or a second command within about 5 seconds skips its

@@ -189,7 +189,7 @@ pub async fn enumerate_entities_for_device(
     entities: &mut EntityList,
 ) -> anyhow::Result<()> {
     // Removal of a control waits for a later device list than this one.
-    entities.set_device_list_refresh(d.http_device_list_refreshes);
+    entities.set_device_list_refresh(d.http_device_list_fetched_at_ms);
     enumerate_device_entities(d, state, entities, true).await
 }
 
@@ -515,8 +515,7 @@ mod test {
     #[tokio::test]
     async fn the_entity_list_records_the_device_list_refresh() {
         let mut device = h7124_as(DeviceType::AirPurifier);
-        let info = device.http_device_info.clone().unwrap();
-        device.set_http_device_info(info);
+        device.http_device_list_fetched_at_ms = Some(1_700_000_000_000);
         let state: StateHandle = Arc::new(State::new());
         state
             .device_mut(&device.sku, &device.id)
@@ -529,7 +528,7 @@ mod test {
         enumerate_entities_for_device(&device, &state, &mut entities)
             .await
             .unwrap();
-        assert_eq!(entities.device_list_refresh(), 1);
+        assert_eq!(entities.device_list_refresh(), Some(1_700_000_000_000));
     }
 
     #[tokio::test]
