@@ -113,7 +113,15 @@ async fn entities_for_work_mode(
     let quirk = d.resolve_quirk();
 
     for work_mode in work_modes.modes.values() {
+        // A mode or preset with a non-integer value is malformed metadata,
+        // not a removed control, so the list is incomplete and anything
+        // published from it is kept.
         let Some(mode_num) = work_mode.value.as_i64() else {
+            entities.mark_incomplete();
+            log::warn!(
+                "Skipping work mode with a non-integer value: {}",
+                work_mode.name
+            );
             continue;
         };
 
@@ -134,15 +142,22 @@ async fn entities_for_work_mode(
                 )?);
             } else {
                 for value in &work_mode.values {
-                    if let Some(mode_value) = value.value.as_i64() {
-                        entities.add(ButtonConfig::activate_work_mode_preset(
-                            d,
-                            &value.computed_label,
-                            &work_mode.name,
-                            mode_num,
-                            mode_value,
-                        )?);
-                    }
+                    let Some(mode_value) = value.value.as_i64() else {
+                        entities.mark_incomplete();
+                        log::warn!(
+                            "Skipping preset with a non-integer value: {} {}",
+                            work_mode.name,
+                            value.computed_label
+                        );
+                        continue;
+                    };
+                    entities.add(ButtonConfig::activate_work_mode_preset(
+                        d,
+                        &value.computed_label,
+                        &work_mode.name,
+                        mode_num,
+                        mode_value,
+                    )?);
                 }
             }
         } else {
@@ -693,6 +708,31 @@ mod test {
         assert!(
             !entities.is_complete(),
             "a published gear number must survive invalid metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mode_with_a_non_integer_value_keeps_the_list_incomplete() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        let info = device.http_device_info.as_mut().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        // The Turbo mode's id arrives as text instead of an integer.
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        json["parameters"]["fields"][0]["options"][3]["value"] = serde_json::json!("7");
+        *cap = serde_json::from_value(json).unwrap();
+        let cap = cap.clone();
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        entities_for_work_mode(&device, &state, &cap, &mut entities)
+            .await
+            .unwrap();
+        assert!(
+            !entities.is_complete(),
+            "a published Turbo button must survive a malformed mode id"
         );
     }
 
