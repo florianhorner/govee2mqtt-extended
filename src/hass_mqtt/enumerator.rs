@@ -188,6 +188,8 @@ pub async fn enumerate_entities_for_device(
     state: &StateHandle,
     entities: &mut EntityList,
 ) -> anyhow::Result<()> {
+    // Removal of a control waits for a later device list than this one.
+    entities.set_device_list_refresh(d.http_device_list_refreshes);
     enumerate_device_entities(d, state, entities, true).await
 }
 
@@ -508,6 +510,26 @@ mod test {
             entities.is_complete(),
             "a device without scenes must not block removal for good"
         );
+    }
+
+    #[tokio::test]
+    async fn the_entity_list_records_the_device_list_refresh() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        let info = device.http_device_info.clone().unwrap();
+        device.set_http_device_info(info);
+        let state: StateHandle = Arc::new(State::new());
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert_eq!(entities.device_list_refresh(), 1);
     }
 
     #[tokio::test]

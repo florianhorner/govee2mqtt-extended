@@ -28,6 +28,9 @@ pub struct Device {
 
     pub http_device_info: Option<HttpDeviceInfo>,
     pub last_http_device_update: Option<DateTime<Utc>>,
+    /// How many Platform device lists have reported this device. Discovery
+    /// removes a control only after two of them in a row leave it out.
+    pub http_device_list_refreshes: u64,
 
     pub http_device_state: Option<HttpDeviceState>,
     pub last_http_device_state_update: Option<DateTime<Utc>>,
@@ -282,6 +285,7 @@ impl Device {
     pub fn set_http_device_info(&mut self, info: HttpDeviceInfo) {
         self.http_device_info.replace(info);
         self.last_http_device_update.replace(Utc::now());
+        self.http_device_list_refreshes += 1;
     }
 
     pub fn set_http_device_state(&mut self, state: HttpDeviceState) {

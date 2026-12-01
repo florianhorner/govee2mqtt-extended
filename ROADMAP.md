@@ -19,10 +19,11 @@ User-visible problems with a workaround where one exists.
   only announced again at the next registration (Purge Caches or a restart), because
   nothing refreshes them in between. The fix is to keep the last published configs and
   resend them on registration.
-- A control missing from one Govee device list is removed from Home Assistant at once,
-  which loses its customisations if Govee only left it out by mistake. An empty but
-  successful scene reply removes the scene select the same way. The fix is to remove a
-  config only after it has been missing from two refreshes in a row.
+- A control is removed from Home Assistant once two Govee device lists in a row leave
+  it out, which still loses its customisations if Govee drops it for longer by mistake.
+  Devices without a Govee cloud device list never have controls removed while the
+  add-on runs. Keeping removed configs for a grace period, or counting LAN discovery
+  as a refresh, would cover both.
 - After a command, a fan, purifier or humidifier card can keep its old value until the
   next regular poll when the cloud lags past the second read, a read fails, the first
   read sees an unrelated change, or a second command within about 5 seconds skips its

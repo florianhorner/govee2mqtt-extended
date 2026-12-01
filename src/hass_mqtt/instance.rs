@@ -94,6 +94,9 @@ const DEGRADED_KEY: &str = "__degraded";
 #[derive(Default)]
 pub(crate) struct DiscoveryRegistry {
     by_device: Mutex<HashMap<String, DeviceDiscoveryCache>>,
+    /// Per device, each published topic a complete list left out, with the
+    /// device-list refresh that first left it out.
+    missing_since: Mutex<HashMap<String, BTreeMap<String, u64>>>,
     refresh_permits: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -246,17 +249,34 @@ impl DiscoveryRegistry {
                     previous.insert(topic, cached);
                 }
             }
+            // A topic listed again is no longer pending removal.
+            let mut missing_since = self.missing_since.lock().await;
+            let pending = missing_since.entry(device_id.clone()).or_default();
+            pending.retain(|topic, _| !desired.contains(topic) && previous.contains_key(topic));
             if !remove_missing {
                 continue;
             }
-            let removed: Vec<_> = previous
-                .keys()
-                .filter(|topic| !desired.contains(*topic))
-                .cloned()
-                .collect();
+            // Govee can leave a control out of one device list by mistake.
+            // Remove a topic only when a complete list from a later device-list
+            // refresh still leaves it out, so one bad list costs nothing.
+            let refresh = entities.device_list_refresh;
+            let mut removed = vec![];
+            for topic in previous.keys().filter(|topic| !desired.contains(*topic)) {
+                match pending.get(topic) {
+                    Some(&first) if refresh > first => removed.push(topic.clone()),
+                    Some(_) => {}
+                    None => {
+                        pending.insert(topic.clone(), refresh);
+                    }
+                }
+            }
+            drop(missing_since);
             for topic in removed {
                 publisher.remove_discovery(&topic).await?;
                 previous.remove(&topic);
+                if let Some(pending) = self.missing_since.lock().await.get_mut(&device_id) {
+                    pending.remove(&topic);
+                }
             }
         }
         Ok(())
@@ -286,11 +306,24 @@ pub struct EntityList {
     /// refreshed this pass, because it was built from a failed lookup.
     state_only: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
     incomplete: bool,
+    /// The device-list refresh this list was built from.
+    device_list_refresh: u64,
 }
 
 impl EntityList {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record which device-list refresh this list was built from, so a
+    /// removal waits for a later one.
+    pub fn set_device_list_refresh(&mut self, refresh: u64) {
+        self.device_list_refresh = refresh;
+    }
+
+    #[cfg(test)]
+    pub fn device_list_refresh(&self) -> u64 {
+        self.device_list_refresh
     }
 
     pub fn add<E: EntityInstance + Send + Sync + 'static>(&mut self, e: E) {
@@ -447,6 +480,61 @@ mod test {
         result
     }
 
+    /// The list as built after the given device-list refresh.
+    fn at(mut list: EntityList, refresh: u64) -> EntityList {
+        list.set_device_list_refresh(refresh);
+        list
+    }
+
+    #[tokio::test]
+    async fn a_control_left_out_of_one_device_list_is_kept() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let full = || entities(&[("fan", json!({"a": 1})), ("preset", json!({"b": 2}))]);
+        let without_preset = || entities(&[("fan", json!({"a": 1}))]);
+        registry
+            .refresh(&at(full(), 1), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        // Refresh 2 leaves the preset out. State updates enumerate the same
+        // list again, which is not a new device list.
+        for _ in 0..3 {
+            registry
+                .refresh(&at(without_preset(), 2), &state, &recorder, false, None)
+                .await
+                .unwrap();
+        }
+        // Refresh 3 lists it again: nothing was removed or resent.
+        registry
+            .refresh(&at(full(), 3), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), 2);
+
+        // Left out of two device lists in a row, it is removed.
+        for refresh in [4, 5] {
+            registry
+                .refresh(
+                    &at(without_preset(), refresh),
+                    &state,
+                    &recorder,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            recorder.events.lock().await.last().unwrap(),
+            &(
+                "homeassistant/fan/preset/config".to_string(),
+                Value::Null,
+                false
+            )
+        );
+    }
+
     #[tokio::test]
     async fn discovery_changes_publish_once_and_registration_forces_a_resend() {
         let registry = DiscoveryRegistry::default();
@@ -511,24 +599,30 @@ mod test {
             .refresh(&original, &state, &recorder, false, None)
             .await
             .unwrap();
-        let remaining = entities(&[(
-            "fan",
-            json!({"command_topic":"gv2mqtt/fan/fixture/command"}),
-        )]);
-        registry
-            .refresh(&remaining, &state, &recorder, false, None)
-            .await
-            .unwrap();
-        registry
-            .refresh(
-                &EntityList::new(),
-                &state,
-                &recorder,
-                false,
-                Some("gv2mqtt-fixture"),
-            )
-            .await
-            .unwrap();
+        let remaining = || {
+            entities(&[(
+                "fan",
+                json!({"command_topic":"gv2mqtt/fan/fixture/command"}),
+            )])
+        };
+        for refresh in [1, 2] {
+            registry
+                .refresh(&at(remaining(), refresh), &state, &recorder, false, None)
+                .await
+                .unwrap();
+        }
+        for refresh in [2, 3] {
+            registry
+                .refresh(
+                    &at(EntityList::new(), refresh),
+                    &state,
+                    &recorder,
+                    false,
+                    Some("gv2mqtt-fixture"),
+                )
+                .await
+                .unwrap();
+        }
         let events = recorder.events.lock().await;
         assert_eq!(events.len(), 4);
         assert_eq!(
@@ -573,11 +667,13 @@ mod test {
             .iter()
             .all(|event| event.1 != Value::Null));
 
-        let complete = entities(&[("service", json!({"a": 1}))]);
-        registry
-            .refresh(&complete, &state, &recorder, false, None)
-            .await
-            .unwrap();
+        for refresh in [1, 2] {
+            let complete = entities(&[("service", json!({"a": 1}))]);
+            registry
+                .refresh(&at(complete, refresh), &state, &recorder, false, None)
+                .await
+                .unwrap();
+        }
         let events = recorder.events.lock().await;
         assert_eq!(
             events.last().unwrap(),
@@ -841,10 +937,21 @@ mod test {
             .unwrap();
         assert_eq!(recorder.events.lock().await.len(), 1);
 
+        // The first list that leaves the fan out only marks it.
+        registry
+            .refresh(
+                &at(EntityList::new(), 1),
+                &state,
+                &recorder,
+                false,
+                Some("gv2mqtt-fixture"),
+            )
+            .await
+            .unwrap();
         recorder.fail_next.store(true, Ordering::SeqCst);
         assert!(registry
             .refresh(
-                &EntityList::new(),
+                &at(EntityList::new(), 2),
                 &state,
                 &recorder,
                 false,
@@ -854,7 +961,7 @@ mod test {
             .is_err());
         registry
             .refresh(
-                &EntityList::new(),
+                &at(EntityList::new(), 2),
                 &state,
                 &recorder,
                 false,
@@ -886,10 +993,13 @@ mod test {
             .await
             .is_err());
         *recorder.fail_id.lock().await = None;
-        registry
-            .refresh(&original, &state, &recorder, false, None)
-            .await
-            .unwrap();
+        for refresh in [1, 2] {
+            let original = entities(&[("A", json!({"speed_range_max": 3}))]);
+            registry
+                .refresh(&at(original, refresh), &state, &recorder, false, None)
+                .await
+                .unwrap();
+        }
         let events = recorder.events.lock().await;
         assert_eq!(events.len(), 3);
         assert_eq!(events[1].0, "homeassistant/fan/B/config");

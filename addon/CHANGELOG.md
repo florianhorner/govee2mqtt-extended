@@ -29,8 +29,9 @@ anything is sent.
   IoT update leaves them out, and regular cloud polls refresh them even while IoT
   updates keep arriving.
 - When a device's controls change while the add-on is running, Home Assistant gets the
-  new settings before the next state update, and controls the device no longer lists
-  are removed. Unchanged settings are not resent. If the one-click or work-mode lookup
+  new settings before the next state update. A control is removed only once two Govee
+  device lists in a row leave it out (about 10 minutes), so a single incomplete list
+  no longer costs you its name, area or icon. Unchanged settings are not resent. If the one-click or work-mode lookup
   fails, the existing entities are kept rather than removed.
 - A failed scene lookup no longer stops a device's other controls and their state from
   updating in Home Assistant, and no longer removes the scene select or empties the
@@ -51,10 +52,10 @@ anything is sent.
   appliance nightlight shows no effects for that time. If the one-click lookup fails then,
   one-click scenes are missing until you press Purge Caches or Home Assistant or the
   add-on restarts again.
-- If one Govee device list leaves out a control the device still has, Home Assistant
-  removes that entity with its customisations. The same happens to the scene select
-  when Govee answers with an empty scene list for a device that has scenes. The entity
-  comes back without its customisations once Govee lists it again.
+- If two Govee device lists in a row leave out a control the device still has, or Govee
+  answers twice with an empty scene list for a device that has scenes, Home Assistant
+  removes that entity with its customisations. Devices missing from the Govee cloud
+  device list (LAN-only setups) never have controls removed while the add-on runs.
 - After a command, a fan, purifier or humidifier card can keep its old value until the
   next regular poll (about 15 minutes) when the cloud has not caught up by the second
   read, a read fails, the first read picks up an unrelated change, or a second command
