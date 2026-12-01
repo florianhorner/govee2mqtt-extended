@@ -173,16 +173,7 @@ impl GoveeApiClient {
     /// The device list with the time Govee sent it. A cached or stale copy
     /// keeps the time of the fetch that produced it.
     pub async fn get_device_list(&self) -> anyhow::Result<DeviceListFetch> {
-        match self.fetch_device_list().await {
-            Ok(list) => Ok(list),
-            Err(err) => match legacy_device_list(&crate::cache::CACHE.load()) {
-                Some(list) => {
-                    log::warn!("{err:#}, will use the device list an earlier version cached");
-                    Ok(list)
-                }
-                None => Err(err),
-            },
-        }
+        or_legacy_device_list(self.fetch_device_list().await, &crate::cache::CACHE.load())
     }
 
     async fn fetch_device_list(&self) -> anyhow::Result<DeviceListFetch> {
@@ -802,6 +793,22 @@ pub struct DeviceListFetch {
 /// Versions before the fetch time cached the device list under another key.
 /// An add-on updated while Govee's API fails has nothing under the new key
 /// yet, so it serves that list, as fetched before any later one.
+fn or_legacy_device_list(
+    fetched: anyhow::Result<DeviceListFetch>,
+    cache: &sqlite_cache::Cache,
+) -> anyhow::Result<DeviceListFetch> {
+    match fetched {
+        Ok(list) => Ok(list),
+        Err(err) => match legacy_device_list(cache) {
+            Some(list) => {
+                log::warn!("{err:#}, will use the device list an earlier version cached");
+                Ok(list)
+            }
+            None => Err(err),
+        },
+    }
+}
+
 fn legacy_device_list(cache: &sqlite_cache::Cache) -> Option<DeviceListFetch> {
     let devices: Vec<HttpDeviceInfo> =
         crate::cache::read_cached_value(cache, "http-api", "device-list")?;
@@ -1420,7 +1427,10 @@ pub(crate) mod test {
     #[tokio::test]
     async fn an_update_during_an_outage_serves_the_earlier_cached_list() {
         let cache = fresh_cache();
-        assert!(legacy_device_list(&cache).is_none(), "nothing cached");
+        assert!(
+            or_legacy_device_list(Err(anyhow::anyhow!("outage")), &cache).is_err(),
+            "nothing cached, so the error stands"
+        );
 
         let devices: Vec<HttpDeviceInfo> = serde_json::from_value(
             serde_json::from_str::<JsonValue>(include_str!("../test-data/purifier-h7124.json"))
@@ -1444,9 +1454,22 @@ pub(crate) mod test {
         .await
         .unwrap();
 
-        let list = legacy_device_list(&cache).expect("the earlier list");
+        let list = or_legacy_device_list(Err(anyhow::anyhow!("outage")), &cache)
+            .expect("the earlier list");
         assert_eq!(list.fetched_at_ms, 0, "older than any new fetch");
         assert_eq!(list.devices.len(), devices.len());
+
+        let fresh = DeviceListFetch {
+            fetched_at_ms: 5,
+            devices: vec![],
+        };
+        assert_eq!(
+            or_legacy_device_list(Ok(fresh), &cache)
+                .unwrap()
+                .fetched_at_ms,
+            5,
+            "a successful fetch wins over the earlier list"
+        );
     }
 
     #[derive(Debug, Deserialize)]
