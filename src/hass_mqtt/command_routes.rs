@@ -126,6 +126,8 @@ pub fn canonical_entity_command_topic(topic: &str, canonical_id: &str) -> Option
         HUMIDIFIER_SET_TARGET_ROUTE,
         SET_TEMPERATURE_ROUTE,
         SET_MODE_SCENE_ROUTE,
+        SCENE_NEXT_ROUTE,
+        SCENE_PREV_ROUTE,
         FAN_SET_PERCENTAGE_ROUTE,
         FAN_COMMAND_ROUTE,
     ];
@@ -635,12 +637,7 @@ mod test {
     /// listed here on purpose; otherwise it would skip the gate silently.
     #[test]
     fn every_device_route_is_gated_or_explicitly_exempt() {
-        const EXEMPT: &[&str] = &[
-            REQUEST_PLATFORM_DATA_ROUTE,
-            SCENE_NEXT_ROUTE,
-            SCENE_PREV_ROUTE,
-            SET_MUSIC_PALETTE_ROUTE,
-        ];
+        const EXEMPT: &[&str] = &[REQUEST_PLATFORM_DATA_ROUTE, SET_MUSIC_PALETTE_ROUTE];
         for route in REGISTERED_COMMAND_ROUTES {
             if !route.split('/').any(|segment| segment == ":id") {
                 continue;

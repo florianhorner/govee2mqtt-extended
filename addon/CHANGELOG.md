@@ -15,12 +15,12 @@ anything is sent.
   the bridge reads its state from the Govee cloud about 5 seconds after the command, and
   once more 15 seconds later if the first read shows no change.
 - Commands on entity topics (fan, switch, number, select, light and light segment,
-  humidifier, target temperature and music sensitivity) must target a control the device
-  shows in Home Assistant. Other device and topic combinations are ignored, and the
-  add-on log names the refused topic. Target temperature still accepts either °C or °F.
-  If the bridge cannot work out all of a device's controls, it passes the command on as
-  before. The scene select of a device that lists scenes or modes accepts commands while
-  its scene list is reloading.
+  humidifier, target temperature, music sensitivity and the Scene Next and Scene
+  Previous buttons) must target a control the device shows in Home Assistant. Other
+  device and topic combinations are ignored, and the add-on log names the refused topic.
+  Target temperature still accepts either °C or °F. If the bridge cannot work out all of
+  a device's controls, it passes the command on as before. The scene select of a device
+  that lists scenes or modes accepts commands while its scene list is reloading.
 - Entity IDs and command topics stay the same. No configuration changes are needed.
 
 ### Fixes

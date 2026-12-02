@@ -1529,6 +1529,25 @@ mod tests {
         assert!(format!("{err:#}").contains("does not advertise"));
     }
 
+    /// The scene buttons are advertised only for colour lights, so a
+    /// mistyped `scene-next` for an appliance must not cycle its scenes.
+    #[tokio::test]
+    async fn command_gate_refuses_scene_buttons_for_a_device_without_them() {
+        let (state, humidifier) = state_with_fixture_device("H7141").await;
+        for route in ["scene-next", "scene-prev"] {
+            let topic = format!("gv2mqtt/{}/{route}", topic_safe_id(&humidifier));
+            let mut called = false;
+            let err = dispatch_entity_command(&state, &topic, || async {
+                called = true;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("does not advertise"), "{route}");
+            assert!(!called, "{route} must not reach the handler");
+        }
+    }
+
     #[tokio::test]
     async fn command_gate_preserves_explicit_advanced_routes() {
         let state: StateHandle = Arc::new(crate::service::state::State::new());
