@@ -493,8 +493,9 @@ impl EntityInstance for SceneInfoSensor {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await?;
 
-        // Publish scene catalog as retained MQTT message during registration (once),
-        // not on every state change. HA automations can subscribe to this topic.
+        // Publish the scene catalog as a retained MQTT message whenever this
+        // config goes out (registration, or first announcement at runtime),
+        // not on every state change. HA automations can subscribe to it.
         if let Some(device) = self.state.device_by_id(&self.device_id).await {
             let catalog = self
                 .state

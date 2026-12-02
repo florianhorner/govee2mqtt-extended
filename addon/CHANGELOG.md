@@ -37,8 +37,8 @@ anything is sent.
   bridge cannot match to their speed values, the existing entities are kept rather than
   removed. A device list an earlier version cached, used while Govee's API fails right
   after the update, never counts toward a removal. A control that appears while the
-  add-on runs becomes available at once, and a new Scene Info sensor also publishes the
-  scene catalog.
+  add-on runs is marked available without waiting for a restart, and a new Scene Info
+  sensor also publishes the scene catalog.
 - A failed scene lookup no longer stops a device's other controls and their state from
   updating in Home Assistant, and no longer removes the scene select or empties the
   effect list of a light or nightlight.

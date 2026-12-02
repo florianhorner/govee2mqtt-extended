@@ -267,7 +267,14 @@ async fn enumerate_device_entities(
     // against them today (upstream wez/govee2mqtt#283).
     if matches!(d.device_type(), DeviceType::Fan | DeviceType::AirPurifier) {
         if let Some(fan) = Fan::new(d, state).await? {
-            entities.add(fan);
+            // Speed values whose mode name matched nothing would publish a
+            // fan without its speed control over the full one. Keep the
+            // published config and send only state until they match again.
+            if ParsedWorkMode::with_device(d).is_ok_and(|modes| modes.lost_nested_values()) {
+                entities.add_state_only(fan);
+            } else {
+                entities.add(fan);
+            }
         }
     }
 
@@ -777,6 +784,50 @@ mod test {
                 complete,
                 "renamed modeValue: {rename}"
             );
+        }
+    }
+
+    /// With the gear speeds unmatched, the fan would lose its speed control.
+    /// It must keep its published config and only send state.
+    #[tokio::test]
+    async fn unmatched_localized_mode_values_keep_the_published_fan() {
+        for rename in [false, true] {
+            let mut device = h7124_as(DeviceType::AirPurifier);
+            if rename {
+                let info = device.http_device_info.as_mut().unwrap();
+                let cap = info
+                    .capabilities
+                    .iter_mut()
+                    .find(|cap| cap.instance == "workMode")
+                    .unwrap();
+                let mut json = serde_json::to_value(&*cap).unwrap();
+                json["parameters"]["fields"][1]["options"][0]["name"] =
+                    serde_json::json!("Gangschaltung");
+                *cap = serde_json::from_value(json).unwrap();
+            }
+            let state: StateHandle = Arc::new(State::new());
+            {
+                let mut canonical = state.device_mut(&device.sku, &device.id).await;
+                canonical.set_scene_catalog(SceneCatalogCache {
+                    platform_signature: None,
+                    categories: vec![],
+                });
+            }
+            let mut entities = EntityList::new();
+            enumerate_entities_for_device(&device, &state, &mut entities)
+                .await
+                .unwrap();
+            let fan_id = format!(
+                "gv2mqtt-{}-fan",
+                crate::service::hass::topic_safe_id(&device)
+            );
+            let fan_refreshed = entities
+                .discovery_payloads()
+                .unwrap()
+                .iter()
+                .any(|payload| payload["unique_id"] == fan_id.as_str());
+            assert_eq!(fan_refreshed, !rename, "renamed modeValue: {rename}");
+            assert_eq!(entities.state_only_len() > 0, rename);
         }
     }
 
