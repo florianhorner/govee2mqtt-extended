@@ -267,10 +267,19 @@ async fn enumerate_device_entities(
     // against them today (upstream wez/govee2mqtt#283).
     if matches!(d.device_type(), DeviceType::Fan | DeviceType::AirPurifier) {
         if let Some(fan) = Fan::new(d, state).await? {
-            // Speed values whose mode name matched nothing would publish a
-            // fan without its speed control over the full one. Keep the
-            // published config and send only state until they match again.
-            if ParsedWorkMode::with_device(d).is_ok_and(|modes| modes.lost_nested_values()) {
+            // A work-mode capability that fails to parse, or whose speed
+            // values match no mode name, builds a fan without its speed and
+            // preset controls. Publishing that over the full config would
+            // remove them, so keep the published config and send only state
+            // until the metadata parses again. A fan Home Assistant never saw
+            // still gets this config once.
+            let has_work_mode = d
+                .http_device_info
+                .as_ref()
+                .is_some_and(|info| info.capability_by_instance("workMode").is_some());
+            let degraded = has_work_mode
+                && ParsedWorkMode::with_device(d).map_or(true, |modes| modes.lost_nested_values());
+            if degraded {
                 entities.add_state_only(fan);
             } else {
                 entities.add(fan);
@@ -785,6 +794,47 @@ mod test {
                 "renamed modeValue: {rename}"
             );
         }
+    }
+
+    /// Work-mode metadata that does not parse builds an on/off-only fan. It
+    /// must not replace the published fan with its speed and presets.
+    #[tokio::test]
+    async fn an_unparsable_work_mode_keeps_the_published_fan() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        let info = device.http_device_info.as_mut().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        // No workMode field: the capability cannot be parsed.
+        json["parameters"]["fields"][0]["fieldName"] = serde_json::json!("broken");
+        *cap = serde_json::from_value(json).unwrap();
+        assert!(ParsedWorkMode::with_device(&device).is_err());
+        let state: StateHandle = Arc::new(State::new());
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        let fan_id = format!(
+            "gv2mqtt-{}-fan",
+            crate::service::hass::topic_safe_id(&device)
+        );
+        assert!(!entities
+            .discovery_payloads()
+            .unwrap()
+            .iter()
+            .any(|payload| payload["unique_id"] == fan_id.as_str()));
+        assert!(entities.state_only_len() > 0);
+        assert!(!entities.is_complete());
     }
 
     /// With the gear speeds unmatched, the fan would lose its speed control.
