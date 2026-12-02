@@ -420,13 +420,12 @@ impl DiscoveryPublisher for HassClient {
         &self,
         entity: &(dyn EntityInstance + Send + Sync),
         state: &StateHandle,
-        registration: bool,
+        _registration: bool,
     ) -> anyhow::Result<()> {
-        if registration {
-            entity.publish_config(state, self).await?;
-        } else {
-            entity.discovery_config()?.publish(state, self).await?;
-        }
+        // One path for registration and later announcements, so an entity
+        // that publishes more than its config (the retained scene catalog)
+        // does so whenever its config goes out.
+        entity.publish_config(state, self).await?;
         // Avoid flooding Home Assistant, and give it time to subscribe to a
         // new entity's state topic before its state goes out.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -438,6 +437,12 @@ impl DiscoveryPublisher for HassClient {
             .publish(topic, "", QoS::AtMostOnce, true)
             .await?;
         Ok(())
+    }
+
+    async fn announce_available(&self) -> anyhow::Result<()> {
+        self.publish(availability_topic(), "online")
+            .await
+            .context("online -> availability_topic")
     }
 }
 

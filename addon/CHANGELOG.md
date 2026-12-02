@@ -36,7 +36,9 @@ anything is sent.
   not resent. If the one-click or work-mode lookup fails, or Govee sends mode names the
   bridge cannot match to their speed values, the existing entities are kept rather than
   removed. A device list an earlier version cached, used while Govee's API fails right
-  after the update, never counts toward a removal.
+  after the update, never counts toward a removal. A control that appears while the
+  add-on runs becomes available at once, and a new Scene Info sensor also publishes the
+  scene catalog.
 - A failed scene lookup no longer stops a device's other controls and their state from
   updating in Home Assistant, and no longer removes the scene select or empties the
   effect list of a light or nightlight.
@@ -50,7 +52,8 @@ anything is sent.
 
 - Controls that disappeared while the add-on was stopped, including a work-mode slider
   this version no longer creates because the device lists no usable range, stay in
-  Home Assistant. Delete them there by hand.
+  Home Assistant. Delete them there by hand. So do the entities of a device Govee no
+  longer lists at all.
 - If the scene lookup fails while the add-on starts or Home Assistant restarts, the
   scene select is missing from Home Assistant until scenes load again, and a light or
   appliance nightlight shows no effects for that time. If the one-click lookup fails then,

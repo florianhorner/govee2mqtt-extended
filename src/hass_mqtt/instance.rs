@@ -84,6 +84,10 @@ pub(crate) trait DiscoveryPublisher: Send + Sync {
         registration: bool,
     ) -> anyhow::Result<()>;
     async fn remove_discovery(&self, topic: &str) -> anyhow::Result<()>;
+    /// Tell Home Assistant the bridge is online. Entities announced outside
+    /// a registration subscribe to the availability topic after its last
+    /// (non-retained) message, so they need it sent again.
+    async fn announce_available(&self) -> anyhow::Result<()>;
 }
 
 type DeviceDiscoveryCache = Arc<Mutex<BTreeMap<String, Value>>>;
@@ -166,16 +170,27 @@ impl DiscoveryRegistry {
         force: bool,
         empty_device: Option<&str>,
     ) -> anyhow::Result<()> {
-        let remove_missing = entities.is_complete();
-        self.reconcile(
-            entities,
-            state,
-            publisher,
-            force,
-            empty_device,
-            remove_missing,
-        )
-        .await
+        let mut announced = false;
+        let result = self
+            .reconcile(
+                entities,
+                state,
+                publisher,
+                force,
+                empty_device,
+                &mut announced,
+            )
+            .await;
+        // A forced registration marks the bridge online once it is done.
+        // Any other pass that announced a config does it here, even if a
+        // later publish failed, so what it did announce becomes available.
+        if announced && !force {
+            let available = publisher.announce_available().await;
+            result?;
+            available?;
+            return Ok(());
+        }
+        result
     }
 
     async fn reconcile<P: DiscoveryPublisher>(
@@ -185,8 +200,9 @@ impl DiscoveryRegistry {
         publisher: &P,
         force: bool,
         empty_device: Option<&str>,
-        remove_missing: bool,
+        announced: &mut bool,
     ) -> anyhow::Result<()> {
+        let remove_missing = entities.is_complete();
         let prefix = state.get_hass_disco_prefix().await;
         let mut grouped = BTreeMap::<String, Vec<_>>::new();
         if let Some(device) = empty_device {
@@ -255,6 +271,7 @@ impl DiscoveryRegistry {
                     publisher
                         .publish_discovery(entity.as_ref(), state, force)
                         .await?;
+                    *announced = true;
                     // A degraded config is recorded as such, so it is never
                     // mistaken for the full one and is resent when it changes.
                     let cached = if degraded {
@@ -446,6 +463,8 @@ mod test {
         events: Mutex<Vec<(String, Value, bool)>>,
         fail_next: AtomicBool,
         fail_id: Mutex<Option<String>>,
+        /// How often the bridge was announced online.
+        announced: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
@@ -482,6 +501,11 @@ mod test {
                 .lock()
                 .await
                 .push((topic.to_string(), Value::Null, false));
+            Ok(())
+        }
+
+        async fn announce_available(&self) -> anyhow::Result<()> {
+            self.announced.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -620,6 +644,54 @@ mod test {
             .await
             .unwrap();
         assert!(preset_removed(&recorder.events.lock().await));
+    }
+
+    /// Home Assistant subscribes to the non-retained availability topic when
+    /// a config arrives, so an entity announced after registration stays
+    /// unavailable unless the bridge says it is online again.
+    #[tokio::test]
+    async fn announcing_a_config_after_registration_marks_the_bridge_online() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let announced = || recorder.announced.load(Ordering::SeqCst);
+        let one = || entities(&[("fan", json!({"a": 1}))]);
+        let two = || entities(&[("fan", json!({"a": 1})), ("preset", json!({"b": 2}))]);
+
+        // Registration marks the bridge online itself, after its delay.
+        registry
+            .refresh(&one(), &state, &recorder, true, None)
+            .await
+            .unwrap();
+        assert_eq!(announced(), 0);
+        // Nothing new: nothing to announce.
+        registry
+            .refresh(&one(), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(announced(), 0);
+        // A control that appears later is followed by "online".
+        registry
+            .refresh(&two(), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(announced(), 1);
+
+        // A pass that announces one config and then fails still marks the
+        // bridge online, because the announced one would not be resent.
+        let three = || {
+            entities(&[
+                ("fan", json!({"a": 2})),
+                ("preset", json!({"b": 2})),
+                ("speed", json!({"c": 3})),
+            ])
+        };
+        *recorder.fail_id.lock().await = Some("speed".to_string());
+        assert!(registry
+            .refresh(&three(), &state, &recorder, false, None)
+            .await
+            .is_err());
+        assert_eq!(announced(), 2);
     }
 
     #[tokio::test]
