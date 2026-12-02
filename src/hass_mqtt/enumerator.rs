@@ -109,6 +109,12 @@ async fn entities_for_work_mode(
 ) -> anyhow::Result<()> {
     let mut work_modes = ParsedWorkMode::with_capability(cap)?;
     work_modes.adjust_for_device(&d.sku);
+    // Values whose mode name could not be matched leave out the speed or
+    // preset controls built from them. That is not the device losing them,
+    // so the list is incomplete and the published ones are kept.
+    if work_modes.lost_nested_values() {
+        entities.mark_incomplete();
+    }
 
     let quirk = d.resolve_quirk();
 
@@ -734,6 +740,44 @@ mod test {
             !entities.is_complete(),
             "a published Turbo button must survive a malformed mode id"
         );
+    }
+
+    /// Govee can localize the `modeValue` names and not the `workMode` names
+    /// (upstream wez/govee2mqtt#645). The gear speeds then cannot be joined
+    /// to their mode; that is not the device losing its gear control, so two
+    /// such lists in a row must not remove it.
+    #[tokio::test]
+    async fn unmatched_localized_mode_values_keep_the_list_incomplete() {
+        let parse = |rename: bool| {
+            let mut device = h7124_as(DeviceType::AirPurifier);
+            let info = device.http_device_info.as_mut().unwrap();
+            let cap = info
+                .capabilities
+                .iter_mut()
+                .find(|cap| cap.instance == "workMode")
+                .unwrap();
+            let mut json = serde_json::to_value(&*cap).unwrap();
+            if rename {
+                json["parameters"]["fields"][1]["options"][0]["name"] =
+                    serde_json::json!("Gangschaltung");
+            }
+            *cap = serde_json::from_value(json).unwrap();
+            let cap = cap.clone();
+            (device, cap)
+        };
+        for (rename, complete) in [(false, true), (true, false)] {
+            let (device, cap) = parse(rename);
+            let state: StateHandle = Arc::new(State::new());
+            let mut entities = EntityList::new();
+            entities_for_work_mode(&device, &state, &cap, &mut entities)
+                .await
+                .unwrap();
+            assert_eq!(
+                entities.is_complete(),
+                complete,
+                "renamed modeValue: {rename}"
+            );
+        }
     }
 
     /// Enumerates against a state that already holds an (empty) scene catalog

@@ -12,6 +12,9 @@ pub struct ParsedWorkMode {
     /// The capability described nested `modeValue` data, even if parsing or
     /// localization prevented that data from being attached to a work mode.
     has_nested_value_schema: bool,
+    /// A nested `modeValue` option with values matched no work mode by name,
+    /// so the controls built from those values are missing from this parse.
+    unmatched_nested_values: bool,
 }
 
 impl ParsedWorkMode {
@@ -88,6 +91,9 @@ impl ParsedWorkMode {
                     if let Some(work_mode) = work_modes.get_mut(mode_name) {
                         work_mode.add_values(opt);
                         joined += 1;
+                    } else if opt.extras.contains_key("range") || opt.extras.contains_key("options")
+                    {
+                        work_modes.unmatched_nested_values = true;
                     }
                 }
 
@@ -110,6 +116,14 @@ impl ParsedWorkMode {
             }
         }
         Ok(work_modes)
+    }
+
+    /// Whether values Govee described for a mode were dropped because their
+    /// name matched no work mode (localized names, upstream
+    /// wez/govee2mqtt#645). Controls built from those values are then
+    /// missing for a reason other than the device losing them.
+    pub fn lost_nested_values(&self) -> bool {
+        self.unmatched_nested_values
     }
 
     pub fn add(&mut self, name: String, value: JsonValue) {
@@ -1382,6 +1396,10 @@ mod test {
             wm.has_nested_value_schema,
             "the parser must retain the nested shape even when every join misses"
         );
+        assert!(
+            wm.lost_nested_values(),
+            "the dropped gear values must be reported, so discovery keeps the controls"
+        );
 
         let controls = wm.classify_fan_controls();
         assert!(
@@ -1470,6 +1488,7 @@ ParsedWorkMode {
         },
     },
     has_nested_value_schema: true,
+    unmatched_nested_values: false,
 }
 "#
         );
@@ -1523,6 +1542,7 @@ ParsedWorkMode {
         },
     },
     has_nested_value_schema: true,
+    unmatched_nested_values: false,
 }
 "#
         );
@@ -1614,6 +1634,7 @@ ParsedWorkMode {
         },
     },
     has_nested_value_schema: true,
+    unmatched_nested_values: false,
 }
 "#
         );
@@ -1695,6 +1716,7 @@ ParsedWorkMode {
         },
     },
     has_nested_value_schema: true,
+    unmatched_nested_values: false,
 }
 "#
         );
@@ -1755,6 +1777,7 @@ ParsedWorkMode {
         },
     },
     has_nested_value_schema: true,
+    unmatched_nested_values: false,
 }
 "#
         );

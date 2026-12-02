@@ -33,8 +33,9 @@ anything is sent.
   removed. For devices in the Govee API-key device list, a control is removed only once
   two lists Govee sends in a row leave it out (at least 10 minutes apart), so a single
   incomplete list no longer costs you its name, area or icon. Unchanged settings are
-  not resent. If the one-click or work-mode lookup fails, the existing entities are
-  kept rather than removed.
+  not resent. If the one-click or work-mode lookup fails, or Govee sends mode names the
+  bridge cannot match to their speed values, the existing entities are kept rather than
+  removed.
 - A failed scene lookup no longer stops a device's other controls and their state from
   updating in Home Assistant, and no longer removes the scene select or empties the
   effect list of a light or nightlight.
