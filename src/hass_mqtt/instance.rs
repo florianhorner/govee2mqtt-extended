@@ -273,6 +273,10 @@ impl DiscoveryRegistry {
                 // Lists not built from a Govee device list, such as the
                 // one-click scenes, remove at the first complete pass.
                 None => unlisted.cloned().collect(),
+                // A list an earlier version cached has no fetch time, and may
+                // be older than what Home Assistant shows. It neither starts
+                // nor confirms a removal.
+                Some(crate::platform_api::LEGACY_DEVICE_LIST_FETCHED_AT_MS) => vec![],
                 // Govee can leave a control out of one device list by
                 // mistake. Remove a topic only when a complete list from a
                 // later fetch still leaves it out, so one bad list costs
@@ -559,6 +563,63 @@ mod test {
             )
         );
         assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
+    }
+
+    /// A list an earlier version cached has no fetch time. Served during an
+    /// outage, it must not count as the first of two lists leaving a control
+    /// out, or the next real list would remove it.
+    #[tokio::test]
+    async fn a_legacy_cached_list_neither_starts_nor_confirms_a_removal() {
+        use crate::platform_api::LEGACY_DEVICE_LIST_FETCHED_AT_MS as LEGACY;
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let full = || entities(&[("fan", json!({"a": 1})), ("preset", json!({"b": 2}))]);
+        let without_preset = || entities(&[("fan", json!({"a": 1}))]);
+        let preset_removed = |events: &[(String, Value, bool)]| {
+            events
+                .iter()
+                .any(|(topic, payload, _)| topic.ends_with("/preset/config") && payload.is_null())
+        };
+        registry
+            .refresh(&at(full(), 5), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        registry
+            .refresh(
+                &at(without_preset(), LEGACY),
+                &state,
+                &recorder,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
+        // The first real list to leave it out only starts the removal.
+        registry
+            .refresh(&at(without_preset(), 6), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert!(!preset_removed(&recorder.events.lock().await));
+        assert!(registry.has_pending_removal("gv2mqtt-fixture").await);
+        // A legacy list cannot confirm it either.
+        registry
+            .refresh(
+                &at(without_preset(), LEGACY),
+                &state,
+                &recorder,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!preset_removed(&recorder.events.lock().await));
+        registry
+            .refresh(&at(without_preset(), 7), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert!(preset_removed(&recorder.events.lock().await));
     }
 
     #[tokio::test]

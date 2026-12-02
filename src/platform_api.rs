@@ -809,11 +809,16 @@ fn or_legacy_device_list(
     }
 }
 
+/// Fetch time given to a device list an earlier version cached, which has
+/// none. It is older than any real fetch, and discovery never counts it as a
+/// device list that leaves a control out.
+pub const LEGACY_DEVICE_LIST_FETCHED_AT_MS: u64 = 0;
+
 fn legacy_device_list(cache: &sqlite_cache::Cache) -> Option<DeviceListFetch> {
     let devices: Vec<HttpDeviceInfo> =
         crate::cache::read_cached_value(cache, "http-api", "device-list")?;
     Some(DeviceListFetch {
-        fetched_at_ms: 0,
+        fetched_at_ms: LEGACY_DEVICE_LIST_FETCHED_AT_MS,
         devices,
     })
 }

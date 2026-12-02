@@ -35,7 +35,8 @@ anything is sent.
   incomplete list no longer costs you its name, area or icon. Unchanged settings are
   not resent. If the one-click or work-mode lookup fails, or Govee sends mode names the
   bridge cannot match to their speed values, the existing entities are kept rather than
-  removed.
+  removed. A device list an earlier version cached, used while Govee's API fails right
+  after the update, never counts toward a removal.
 - A failed scene lookup no longer stops a device's other controls and their state from
   updating in Home Assistant, and no longer removes the scene select or empties the
   effect list of a light or nightlight.
