@@ -8,7 +8,7 @@ This is the bridge itself — not one of your Govee devices. It contains:
 
 - A **"Purge Caches"** button — forces Govee2MQTT to re-fetch device data from Govee's servers. Use this after adding new Tap-to-Run shortcuts or if devices seem stale.
 - A **"Version"** sensor — shows which version of Govee2MQTT is running.
-- **Tap-to-Run** scenes — if you've set up shortcuts in the Govee Home app, they appear here as Scene entities. Tap-to-Run uses the Govee account login (email and password). If Govee's login fails, the scenes you already had stay available. If you press Purge Caches while the login is failing, the scenes disappear until Govee's login works again. Then press Purge Caches again, which retries straight away, or wait five minutes and restart the bridge or Home Assistant.
+- **Tap-to-Run** scenes — if you've set up shortcuts in the Govee Home app, they appear here as Scene entities. Tap-to-Run uses the Govee account login (email and password). If Govee's login fails, the scenes you already had stay available. If you press Purge Caches while the login is failing, the scenes stop working until Govee's login works again: they may stay listed, but pressing one does nothing and the add-on log shows the login error. Once the login works, press Purge Caches again, which retries straight away, or wait five minutes and restart the bridge or Home Assistant.
 
 ## What is MQTT?
 
