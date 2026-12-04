@@ -22,9 +22,11 @@ enum SubCommand {
     /// the typed parse drops fields it does not model, so this prints the
     /// raw response instead, with embedded JSON strings expanded for
     /// readability and the IoT topic, secret code, tokens, Wi-Fi network
-    /// name and MAC addresses redacted. An embedded JSON string that does
-    /// not parse is withheld whole. Device ids and device names are left
-    /// in, so look the output over before posting it publicly.
+    /// name, MAC addresses, device ids and BLE names redacted. A device id
+    /// or BLE name is shown as a numbered placeholder, the same number for
+    /// the same device, so entries can still be matched up. An embedded
+    /// JSON string that does not parse is withheld whole. Device names are
+    /// left in, so look the output over before posting it publicly.
     DumpDevices {
         /// Only show devices with this SKU (eg: H7180)
         #[arg(long)]
