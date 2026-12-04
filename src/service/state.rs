@@ -544,9 +544,7 @@ impl State {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color temperature");
                     iot.set_color_temperature(&info.entry, kelvin).await?;
-                    self.device_mut(&device.sku, &device.id)
-                        .await
-                        .set_active_scene(None);
+                    self.record_active_scene(device, None).await?;
                     return Ok(());
                 }
             }
@@ -556,9 +554,7 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} color temperature");
                 client.set_color_temperature(info, kelvin).await?;
-                self.device_mut(&device.sku, &device.id)
-                    .await
-                    .set_active_scene(None);
+                self.record_active_scene(device, None).await?;
                 return Ok(());
             }
         }
@@ -656,9 +652,7 @@ impl State {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color");
                     iot.set_color_rgb(&info.entry, r, g, b).await?;
-                    self.device_mut(&device.sku, &device.id)
-                        .await
-                        .set_active_scene(None);
+                    self.record_active_scene(device, None).await?;
                     return Ok(());
                 }
             }
@@ -668,9 +662,7 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} color");
                 client.set_color_rgb(info, r, g, b).await?;
-                self.device_mut(&device.sku, &device.id)
-                    .await
-                    .set_active_scene(None);
+                self.record_active_scene(device, None).await?;
                 return Ok(());
             }
         }
@@ -1015,6 +1007,24 @@ impl State {
         );
     }
 
+    /// The AWS IoT session to send a device command over in place of a LAN
+    /// record that has gone quiet: the device has such a record, nothing has
+    /// answered there lately, and the session can carry the device's
+    /// commands. The whole Dream View round trip uses it, so that switching
+    /// off takes the route switching on did.
+    async fn iot_in_place_of_lan<'a>(
+        &self,
+        device: &'a Device,
+    ) -> Option<(IotClient, &'a crate::service::device::UndocDeviceInfo)> {
+        if device.lan_device.is_none() || device.answers_on_lan() || !device.iot_api_supported() {
+            return None;
+        }
+        Some((
+            self.get_iot_client().await?,
+            device.undoc_device_info.as_ref()?,
+        ))
+    }
+
     /// Put a TV backlight into video (camera sync) mode: whole screen,
     /// movie style, full saturation. The Platform API's `dreamViewToggle`
     /// answers 400 "The device does not has DreamView" on the H605C even
@@ -1028,16 +1038,12 @@ impl State {
     pub async fn device_set_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let encoded = crate::ble::video_mode_command(true, false, 100).base64();
 
-        let iot = self
-            .get_iot_client()
-            .await
-            .filter(|_| device.undoc_device_info.is_some());
+        // A UDP send succeeds with nobody listening, so a device that has
+        // gone quiet on the LAN is left to the IoT session when there is one.
+        let stand_in = self.iot_in_place_of_lan(device).await;
 
-        if let Some(lan_dev) = &device.lan_device {
-            // A UDP send succeeds with nobody listening, so a device that
-            // has gone quiet on the LAN is left to the IoT session when
-            // there is one.
-            if iot.is_none() || device.answers_on_lan() {
+        if stand_in.is_none() {
+            if let Some(lan_dev) = &device.lan_device {
                 log::info!("Using LAN API to set {device} video mode");
                 lan_dev.send_real(encoded.clone()).await?;
                 sleep(Duration::from_millis(300)).await;
@@ -1046,7 +1052,14 @@ impl State {
             }
         }
 
-        if let (Some(iot), Some(info)) = (iot, &device.undoc_device_info) {
+        let iot = match stand_in {
+            Some(iot) => Some(iot),
+            None => self
+                .get_iot_client()
+                .await
+                .zip(device.undoc_device_info.as_ref()),
+        };
+        if let Some((iot, info)) = iot {
             log::info!("Using IoT API to set {device} video mode");
             iot.send_real(&info.entry, encoded).await?;
             return self.latch_video_mode_on(device).await;
@@ -1096,29 +1109,59 @@ impl State {
         let current = stored.as_ref().unwrap_or(device);
         let state = current.device_state();
         let was_powered_off = current.is_powered_off() == Some(true);
+        // The generic colour and power setters try a LAN record first and
+        // give up when it does not answer, so a device that was switched on
+        // over IoT instead of its quiet LAN record is switched off over it.
+        let stand_in = self.iot_in_place_of_lan(current).await;
 
-        match state {
-            Some(state) if state.kelvin != 0 => {
-                self.device_set_color_temperature(device, state.kelvin)
-                    .await?;
+        if let Some((iot, info)) = &stand_in {
+            log::info!("Using IoT API to leave video mode on {device}");
+            match state {
+                Some(state) if state.kelvin != 0 => {
+                    iot.set_color_temperature(&info.entry, state.kelvin).await?;
+                }
+                Some(state) => {
+                    let color = state.color;
+                    iot.set_color_rgb(&info.entry, color.r, color.g, color.b)
+                        .await?;
+                }
+                None => {
+                    iot.set_color_temperature(&info.entry, 6500).await?;
+                }
             }
-            Some(state) => {
-                let color = state.color;
-                self.device_set_color_rgb(device, color.r, color.g, color.b)
-                    .await?;
-            }
-            None => {
-                self.device_set_color_temperature(device, 6500).await?;
+            self.device_mut(&device.sku, &device.id)
+                .await
+                .set_active_scene(None);
+        } else {
+            match state {
+                Some(state) if state.kelvin != 0 => {
+                    self.device_set_color_temperature(device, state.kelvin)
+                        .await?;
+                }
+                Some(state) => {
+                    let color = state.color;
+                    self.device_set_color_rgb(device, color.r, color.g, color.b)
+                        .await?;
+                }
+                None => {
+                    self.device_set_color_temperature(device, 6500).await?;
+                }
             }
         }
         self.device_mut(&device.sku, &device.id)
             .await
             .set_video_mode(false);
 
-        let restored_power = if was_powered_off {
-            self.device_power_on(device, false).await
-        } else {
+        let restored_power = if !was_powered_off {
             Ok(())
+        } else if let Some((iot, info)) = &stand_in {
+            let sent = iot.set_power_state(&info.entry, false).await;
+            if sent.is_ok() {
+                self.record_power_command(device, false).await;
+            }
+            sent
+        } else {
+            self.device_power_on(device, false).await
         };
         // The device guard is released: notifying while holding it deadlocks.
         let notified = self.notify_of_state_change(&device.id).await;

@@ -2040,6 +2040,19 @@ mod tests {
         );
     }
 
+    /// The undocumented-API entry (with its AWS IoT topic) of an H605C, from
+    /// the checked-in device list.
+    fn tv_backlight_undoc_entry() -> crate::undoc_api::DeviceEntry {
+        crate::platform_api::from_json::<crate::undoc_api::DevicesResponse, _>(include_str!(
+            "../../test-data/undoc-device-list-issue-21.json"
+        ))
+        .expect("the undocumented device list parses")
+        .devices
+        .into_iter()
+        .find(|entry| entry.sku == "H605C")
+        .expect("the fixture lists an H605C")
+    }
+
     /// The LAN discovery record is never cleared and a UDP send succeeds with
     /// nobody listening, so a device that stopped answering on the LAN would
     /// latch the switch ON without anything reaching it. A device that has
@@ -2047,14 +2060,7 @@ mod tests {
     /// when that session is up.
     #[tokio::test]
     async fn video_mode_uses_iot_when_the_lan_record_is_stale() {
-        let entry = crate::platform_api::from_json::<crate::undoc_api::DevicesResponse, _>(
-            include_str!("../../test-data/undoc-device-list-issue-21.json"),
-        )
-        .expect("the undocumented device list parses")
-        .devices
-        .into_iter()
-        .find(|entry| entry.sku == "H605C")
-        .expect("the fixture lists an H605C");
+        let entry = tv_backlight_undoc_entry();
         let topic = entry
             .device_topic()
             .expect("the H605C entry has an IoT topic")
@@ -2476,6 +2482,129 @@ mod tests {
             ],
             "the light the bridge was just told to switch off must be switched off again"
         );
+    }
+
+    /// Switching on went over AWS IoT because the LAN record had gone quiet,
+    /// so switching off has to as well: the generic colour and power setters
+    /// try a LAN record first and give up when it does not answer, which
+    /// would leave camera sync running and the latch on.
+    #[tokio::test]
+    async fn leaving_video_mode_uses_iot_when_the_lan_record_is_stale() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, platform) = capture_server();
+        let (port, captured) = spawn_capturing_broker();
+        let client = Client::with_auto_id().expect("mosquitto client");
+        client
+            .connect("127.0.0.1", port.into(), Duration::from_secs(60), None)
+            .await
+            .expect("the fake broker accepts the connection");
+        let entry = tv_backlight_undoc_entry();
+        let topic = entry
+            .device_topic()
+            .expect("the H605C entry has an IoT topic")
+            .to_string();
+        let state = tv_backlight_on_platform(&base_url, Some(false)).await;
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(client))
+            .await;
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            device.set_lan_device(crate::lan_api::LanDevice {
+                ip: "127.0.0.2".parse().expect("loopback address"),
+                device: TV_BACKLIGHT_ID.to_string(),
+                sku: "H605C".to_string(),
+                ble_version_hard: String::new(),
+                ble_version_soft: String::new(),
+                wifi_version_hard: String::new(),
+                wifi_version_soft: String::new(),
+            });
+            device.last_lan_device_update =
+                Some(chrono::Utc::now() - chrono::Duration::minutes(30));
+            device.set_undoc_device_info(entry, None);
+            device.set_video_mode(true);
+        }
+        let device = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .expect("device is in the state map");
+        let before = platform.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        let result = state.device_leave_video_mode(&device).await;
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let frames = payloads_on(&captured, &topic, Duration::from_secs(3)).await;
+        assert_eq!(frames.len(), 2, "IoT frames: {frames:?}");
+        assert!(
+            frames[0].contains("colorwc") && frames[0].contains("\"r\":255"),
+            "the colour write must go over IoT: {}",
+            frames[0]
+        );
+        assert!(
+            frames[1].contains("\"cmd\":\"turn\"") && frames[1].contains("\"val\":0"),
+            "a light reported off must be switched off over IoT: {}",
+            frames[1]
+        );
+        assert!(
+            platform_controls_after(&platform, before).is_empty(),
+            "nothing may go over the Platform API"
+        );
+        result.expect("leaving video mode succeeds");
+        assert_eq!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .and_then(|d| d.video_mode()),
+            Some(false)
+        );
+    }
+
+    /// A colour or colour temperature write over the Platform API ends video
+    /// mode. Home Assistant has to be told when the write moves the latch,
+    /// or the switch keeps showing ON until something else publishes: the
+    /// delayed Platform poll does nothing for a device whose `type` the
+    /// Platform API leaves out.
+    #[tokio::test]
+    async fn a_platform_colour_write_publishes_the_exit_from_video_mode() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, _) = capture_server();
+        for temperature in [false, true] {
+            let (port, captured) = spawn_capturing_broker();
+            let state = tv_backlight_on_platform(&base_url, Some(true)).await;
+            state
+                .device_mut("H605C", TV_BACKLIGHT_ID)
+                .await
+                .set_video_mode(true);
+            state.set_hass_client(client_connected_to(port).await).await;
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+            if temperature {
+                state.device_set_color_temperature(&device, 4000).await
+            } else {
+                state.device_set_color_rgb(&device, 0, 0, 255).await
+            }
+            .expect("the colour write succeeds");
+
+            assert_eq!(
+                state
+                    .device_by_id(TV_BACKLIGHT_ID)
+                    .await
+                    .and_then(|d| d.video_mode()),
+                Some(false)
+            );
+            assert_eq!(
+                payloads_on(&captured, &topic, Duration::from_secs(3)).await,
+                ["OFF"],
+                "colour temperature write: {temperature}"
+            );
+        }
     }
 
     /// After a bridge restart the latch is unknown and a colour write does
