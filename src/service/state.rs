@@ -998,20 +998,14 @@ impl State {
             lan_dev.send_real(encoded.clone()).await?;
             sleep(Duration::from_millis(300)).await;
             lan_dev.send_real(encoded).await?;
-            let mut canonical = self.device_mut(&device.sku, &device.id).await;
-            canonical.set_active_scene(None);
-            canonical.set_video_mode(true);
-            return Ok(());
+            return self.latch_video_mode_on(device).await;
         }
 
         if let Some(iot) = self.get_iot_client().await {
             if let Some(info) = &device.undoc_device_info {
                 log::info!("Using IoT API to set {device} video mode");
                 iot.send_real(&info.entry, encoded).await?;
-                let mut canonical = self.device_mut(&device.sku, &device.id).await;
-                canonical.set_active_scene(None);
-                canonical.set_video_mode(true);
-                return Ok(());
+                return self.latch_video_mode_on(device).await;
             }
         }
 
@@ -1019,6 +1013,20 @@ impl State {
             "Unable to set video mode for {device}: it answers neither on the \
              LAN nor through the AWS IoT session"
         );
+    }
+
+    /// Record that the bridge put the device into video mode and tell Home
+    /// Assistant. Govee reports nothing for this mode, and a LAN device is
+    /// not polled after a control, so nothing else would publish the
+    /// switch's new state until the next periodic query.
+    async fn latch_video_mode_on(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
+        {
+            let mut canonical = self.device_mut(&device.sku, &device.id).await;
+            canonical.set_active_scene(None);
+            canonical.set_video_mode(true);
+        }
+        // The device guard is released: notifying while holding it deadlocks.
+        self.notify_of_state_change(&device.id).await
     }
 
     /// Leave video mode by writing the last known colour (or colour

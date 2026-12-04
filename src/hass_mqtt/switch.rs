@@ -55,6 +55,21 @@ impl SwitchConfig {
     }
 }
 
+/// What Home Assistant's MQTT switch reads as "unknown" on its state topic.
+const SWITCH_RESET_PAYLOAD: &str = "None";
+
+/// The state payload for the Dream View Toggle: the bridge's own latch, or
+/// the reset payload while it has none. State messages are not retained, so
+/// without the reset a bridge restart would leave Home Assistant showing the
+/// state it remembers from before, which nothing has verified.
+fn dream_view_toggle_payload(video_mode: Option<bool>) -> &'static str {
+    match video_mode {
+        Some(true) => "ON",
+        Some(false) => "OFF",
+        None => SWITCH_RESET_PAYLOAD,
+    }
+}
+
 pub struct CapabilitySwitch {
     switch: SwitchConfig,
     device_id: String,
@@ -109,11 +124,12 @@ impl EntityInstance for CapabilitySwitch {
             // Govee reports nothing for this toggle (empty Platform state,
             // unchanged IoT colour and mode), so the bridge's own latch from
             // the ptReal video-mode path is the state; unknown until used.
-            if let Some(on) = device.video_mode() {
-                client
-                    .publish(&self.switch.state_topic, if on { "ON" } else { "OFF" })
-                    .await?;
-            }
+            client
+                .publish(
+                    &self.switch.state_topic,
+                    dream_view_toggle_payload(device.video_mode()),
+                )
+                .await?;
             return Ok(());
         }
 

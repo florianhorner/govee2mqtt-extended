@@ -1869,4 +1869,218 @@ mod tests {
             .expect("notify must not block")
             .expect("an absent device is skipped, not an error");
     }
+
+    type CapturedPublishes = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// Reads one MQTT packet: the first header byte and the packet body.
+    fn read_mqtt_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).ok()?;
+        let first = byte[0];
+        let mut remaining = 0usize;
+        let mut shift = 0;
+        loop {
+            stream.read_exact(&mut byte).ok()?;
+            remaining |= usize::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let mut body = vec![0u8; remaining];
+        stream.read_exact(&mut body).ok()?;
+        Some((first, body))
+    }
+
+    /// A minimal MQTT 3.1.1 broker for one client: it accepts the
+    /// connection and records every PUBLISH as (topic, payload), so a test
+    /// can see what the bridge actually sent to Home Assistant.
+    fn spawn_capturing_broker() -> (u16, CapturedPublishes) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake broker");
+        let port = listener.local_addr().expect("fake broker address").port();
+        let captured: CapturedPublishes = Arc::default();
+        let sink = captured.clone();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            while let Some((first, body)) = read_mqtt_packet(&mut stream) {
+                match first >> 4 {
+                    // CONNECT: accept it.
+                    1 => {
+                        if stream.write_all(&[0x20, 0x02, 0x00, 0x00]).is_err() {
+                            return;
+                        }
+                    }
+                    // PUBLISH: record the topic and payload.
+                    3 => {
+                        let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                        let topic = String::from_utf8_lossy(&body[2..2 + topic_len]).into_owned();
+                        let packet_id_len = if (first >> 1) & 0b11 != 0 { 2 } else { 0 };
+                        let payload =
+                            String::from_utf8_lossy(&body[2 + topic_len + packet_id_len..])
+                                .into_owned();
+                        sink.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((topic, payload));
+                    }
+                    // PINGREQ
+                    12 => {
+                        if stream.write_all(&[0xd0, 0x00]).is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (port, captured)
+    }
+
+    async fn client_connected_to(port: u16) -> HassClient {
+        let client = Client::with_auto_id().expect("mosquitto client");
+        client
+            .connect("127.0.0.1", port.into(), Duration::from_secs(60), None)
+            .await
+            .expect("the fake broker accepts the connection");
+        HassClient { client }
+    }
+
+    /// Payloads published to `topic` so far, or after `wait` at most.
+    async fn payloads_on(captured: &CapturedPublishes, topic: &str, wait: Duration) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let seen: Vec<String> = captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(t, _)| t == topic)
+                .map(|(_, payload)| payload.clone())
+                .collect();
+            if !seen.is_empty() || tokio::time::Instant::now() >= deadline {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    const TV_BACKLIGHT_ID: &str = "AA:BB:CC:DD:EE:FF:42:2A";
+
+    fn dream_view_capability() -> DeviceCapability {
+        DeviceCapability {
+            kind: DeviceCapabilityKind::Toggle,
+            instance: "dreamViewToggle".to_string(),
+            parameters: None,
+            alarm_type: None,
+            event_state: None,
+        }
+    }
+
+    /// A TV backlight that advertises `dreamViewToggle`, optionally
+    /// discovered on the LAN. The address is loopback but not 127.0.0.1,
+    /// where the `lan_api` loopback test counts datagrams on the command
+    /// port; nothing listens here and UDP sends still succeed.
+    async fn tv_backlight_state(on_lan: bool) -> StateHandle {
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            device.set_http_device_info(crate::platform_api::HttpDeviceInfo {
+                sku: "H605C".to_string(),
+                device: TV_BACKLIGHT_ID.to_string(),
+                device_name: "TV Backlight".to_string(),
+                device_type: DeviceType::Light,
+                capabilities: vec![dream_view_capability()],
+            });
+            if on_lan {
+                device.set_lan_device(crate::lan_api::LanDevice {
+                    ip: "127.0.0.2".parse().expect("loopback address"),
+                    device: TV_BACKLIGHT_ID.to_string(),
+                    sku: "H605C".to_string(),
+                    ble_version_hard: String::new(),
+                    ble_version_soft: String::new(),
+                    wifi_version_hard: String::new(),
+                    wifi_version_soft: String::new(),
+                });
+            }
+        }
+        state
+    }
+
+    /// The video-mode write over the LAN only moves the bridge's own latch.
+    /// The coordinator does not poll a LAN device after a control, so the
+    /// switch has to be told right away or it sits on its old state until
+    /// the next periodic query.
+    #[tokio::test]
+    async fn lan_video_mode_write_publishes_the_latched_switch_state() {
+        let (port, captured) = spawn_capturing_broker();
+        let state = tv_backlight_state(true).await;
+        state.set_hass_client(client_connected_to(port).await).await;
+        let device = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .expect("device is in the state map");
+        let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+        state
+            .device_set_video_mode(&device)
+            .await
+            .expect("the LAN write and the state publish succeed");
+
+        assert_eq!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .and_then(|d| d.video_mode()),
+            Some(true)
+        );
+        assert_eq!(
+            payloads_on(&captured, &topic, Duration::from_secs(3)).await,
+            ["ON"],
+            "the Dream View Toggle state topic must carry the latch"
+        );
+    }
+
+    /// Home Assistant keeps the last state an entity reported and the state
+    /// messages are not retained, so after a bridge restart (latch unknown)
+    /// the switch has to be sent the reset payload or it keeps showing a
+    /// state nobody has verified.
+    #[tokio::test]
+    async fn dream_view_toggle_publishes_its_latch_and_resets_when_unknown() {
+        for (latch, expected) in [(Some(true), "ON"), (Some(false), "OFF"), (None, "None")] {
+            let (port, captured) = spawn_capturing_broker();
+            let state = tv_backlight_state(false).await;
+            if let Some(on) = latch {
+                state
+                    .device_mut("H605C", TV_BACKLIGHT_ID)
+                    .await
+                    .set_video_mode(on);
+            }
+            let client = client_connected_to(port).await;
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let switch = crate::hass_mqtt::switch::CapabilitySwitch::new(
+                &device,
+                &state,
+                &dream_view_capability(),
+            )
+            .await
+            .expect("the capability builds a switch");
+            let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+            switch
+                .notify_state(&client)
+                .await
+                .expect("the state publish succeeds");
+
+            assert_eq!(
+                payloads_on(&captured, &topic, Duration::from_secs(3)).await,
+                [expected],
+                "latch {latch:?}"
+            );
+        }
+    }
 }
