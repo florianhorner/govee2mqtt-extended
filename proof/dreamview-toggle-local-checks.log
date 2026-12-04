@@ -1,0 +1,348 @@
+== dreamViewToggle over ptReal - local checks 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 2619cbc (tree 8561c910b4c8).
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 366 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.44s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 367 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.61s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test ble::test::video_mode::whole_screen_movie_full_saturation ... ok
+test ble::test::video_mode::part_screen_game_style ... ok
+test ble::test::video_mode::saturation_is_clamped_to_100 ... ok
+test service::device::test::video_mode_latch_is_cleared_by_a_colour_or_scene_write ... ok
+
+== re-run after the review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 0f460bc.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 368 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.44s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 369 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.51s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::hass::tests::lan_video_mode_write_publishes_the_latched_switch_state ... ok
+test service::hass::tests::dream_view_toggle_publishes_its_latch_and_resets_when_unknown ... ok
+
+== the same tests against the tree without the fix ==
+$ cargo test --all -- lan_video_mode_write_publishes dream_view_toggle_publishes
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 366 filtered out
+(lan_video_mode_write_publishes_the_latched_switch_state: nothing published on the
+Dream View Toggle state topic, expected ON; dream_view_toggle_publishes_its_latch_and_resets_when_unknown:
+nothing published with the latch unknown, expected None)
+
+== re-run after the second round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 4bb3117.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 372 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.20s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 373 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.30s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::hass::tests::leaving_video_mode_switches_a_light_that_was_off_back_off ... ok
+test service::hass::tests::leaving_video_mode_publishes_the_latch_when_it_was_unknown ... ok
+test service::hass::tests::a_music_palette_write_publishes_the_exit_from_video_mode ... ok
+test service::hass::tests::a_scene_write_publishes_the_exit_from_video_mode ... ok
+
+== the new tests against the tree without the fix ==
+The tree of commit 4bb3117 with src/service/state.rs of its parent and the tests kept.
+$ cargo test --all -- leaving_video_mode
+test service::hass::tests::leaving_video_mode_publishes_the_latch_when_it_was_unknown ... FAILED
+test service::hass::tests::leaving_video_mode_switches_a_light_that_was_off_back_off ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 370 filtered out
+(the first: the Dream View Toggle state topic carried nothing, expected OFF;
+ the second: a light reported off was left on, only the colour write was sent)
+$ cargo test --all -- a_music_palette_write a_scene_write
+test service::hass::tests::a_scene_write_publishes_the_exit_from_video_mode ... FAILED
+test service::hass::tests::a_music_palette_write_publishes_the_exit_from_video_mode ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 370 filtered out
+(both: the Dream View Toggle state topic carried nothing, expected OFF)
+
+== re-run after the third round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 8a20d03.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 373 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.19s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 374 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.26s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new test (cargo test --all, default features) ==
+test service::hass::tests::a_segment_colour_write_publishes_the_exit_from_video_mode ... ok
+
+== the new test against the tree without the fix ==
+The tree of commit d51c8dd with the new test added.
+$ cargo test --all -- a_segment_colour_write
+test service::hass::tests::a_segment_colour_write_publishes_the_exit_from_video_mode ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 372 filtered out
+(the Dream View Toggle state topic carried nothing, expected OFF, after a segment
+ colour write on a LAN-pollable device whose latch was ON)
+
+== re-run after the fourth round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 716fa76.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 374 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.31s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 375 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.29s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new test (cargo test --all, default features) ==
+test service::hass::tests::leaving_video_mode_reads_the_power_state_after_the_control_queue ... ok
+
+== the new test against the tree without the fix ==
+The tree of commit 716fa76 with src/service/state.rs of its parent and the test kept.
+$ cargo test --all -- leaving_video_mode
+test service::hass::tests::leaving_video_mode_reads_the_power_state_after_the_control_queue ... FAILED
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 371 filtered out
+(a light switched off after the caller took its clone got the colour write only:
+ the powerSwitch off that should follow was never sent)
+
+== re-run after the fifth round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 755362b.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 377 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.30s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 378 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.42s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::hass::tests::leaving_video_mode_switches_off_a_light_with_no_declared_type ... ok
+test service::hass::tests::leaving_video_mode_honours_a_power_off_the_device_has_not_reported ... ok
+test service::hass::tests::video_mode_uses_iot_when_the_lan_record_is_stale ... ok
+
+== the new tests against the tree without the fix ==
+The tree of commit 755362b with the changes to src/service/state.rs, src/service/device.rs
+and docs/FAQ.md reverted; the tests and the test-only constructor in src/service/iot.rs kept.
+$ cargo test --all -- leaving_video_mode video_mode_uses_iot
+test service::hass::tests::leaving_video_mode_honours_a_power_off_the_device_has_not_reported ... FAILED
+test service::hass::tests::leaving_video_mode_switches_off_a_light_with_no_declared_type ... FAILED
+test service::hass::tests::video_mode_uses_iot_when_the_lan_record_is_stale ... FAILED
+test result: FAILED. 3 passed; 3 failed; 0 ignored; 0 measured; 371 filtered out
+(the first: after a power-off the device had not reported yet, the colour write was
+ not followed by a power-off; the second: a light with no declared type got the colour
+ write and no power-off; the third: a device that last answered on the LAN 30 minutes
+ ago was sent nothing over IoT)
+
+== re-run after the sixth round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit ab05843.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 379 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.29s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 380 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.26s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::hass::tests::leaving_video_mode_uses_iot_when_the_lan_record_is_stale ... ok
+test service::hass::tests::a_platform_colour_write_publishes_the_exit_from_video_mode ... ok
+
+== the new tests against the tree without the fix ==
+The tree of commit ab05843 with src/service/state.rs of its parent and the tests kept.
+$ cargo test --all -- leaving_video_mode_uses_iot a_platform_colour_write video_mode_uses_iot
+test service::hass::tests::leaving_video_mode_uses_iot_when_the_lan_record_is_stale ... FAILED
+test service::hass::tests::a_platform_colour_write_publishes_the_exit_from_video_mode ... FAILED
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 376 filtered out
+(the first: a device whose LAN record had gone quiet was sent nothing over IoT when
+ leaving video mode; the second: the Dream View Toggle state topic carried nothing,
+ expected OFF, after a colour write over the Platform API; the passing one is the
+ switching-on test from the previous round)
+
+== re-run after the seventh round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 59e8e24.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 382 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.24s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 383 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.31s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::iot::test::a_packet_without_power_does_not_hide_a_pending_power_command ... ok
+test service::hass::tests::leaving_video_mode_uses_the_platform_api_when_the_lan_record_is_stale ... ok
+test service::hass::tests::leaving_video_mode_restores_a_colour_the_device_has_not_reported ... ok
+
+== the new tests against the tree without the fix ==
+The tree of commit 59e8e24 with the sources of its parent and the tests kept.
+$ cargo test --all -- a_packet_without_power leaving_video_mode_uses_the_platform_api leaving_video_mode_restores_a_colour
+test service::iot::test::a_packet_without_power_does_not_hide_a_pending_power_command ... FAILED
+test service::hass::tests::leaving_video_mode_uses_the_platform_api_when_the_lan_record_is_stale ... FAILED
+test service::hass::tests::leaving_video_mode_restores_a_colour_the_device_has_not_reported ... FAILED
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 379 filtered out
+(the first: a mode-only IoT packet made the carried-forward "on" look newer than a
+ pending power-off; the second: with a quiet LAN record and no IoT session nothing
+ was sent over the Platform API; the third: the older reported colour was written
+ back and the light was switched off after a colour write had switched it on)

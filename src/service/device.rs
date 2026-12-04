@@ -12,6 +12,19 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+/// A colour or colour temperature the bridge sent over the Platform API or
+/// AWS IoT, which the device has not necessarily reported back yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PendingColor {
+    Rgb(DeviceColor),
+    Kelvin(u32),
+}
+
+/// The newest of several observation times.
+fn newest(times: [Option<DateTime<Utc>>; 3]) -> Option<DateTime<Utc>> {
+    times.into_iter().flatten().max()
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Device {
     pub sku: String,
@@ -43,6 +56,15 @@ pub struct Device {
     /// forward, so it cannot serve as the mode observation time.
     /// Stamped by the IoT subscriber merge (see service/iot.rs).
     pub last_iot_mode_update: Option<DateTime<Utc>>,
+    /// When an IoT packet last carried the power state itself (`onOff`,
+    /// `brightness`, `color` or `colorTemInKelvin`). Every IoT packet
+    /// re-stamps `last_iot_device_status_update`, including ones whose merge
+    /// carries the cached power state forward, so that stamp cannot say when
+    /// power was last observed. Stamped by the IoT subscriber merge.
+    pub last_iot_power_update: Option<DateTime<Utc>>,
+    /// When an IoT packet last carried the colour (`color` or
+    /// `colorTemInKelvin`). Stamped by the IoT subscriber merge.
+    pub last_iot_color_update: Option<DateTime<Utc>>,
 
     pub nightlight_state: Option<NotifyHumidifierNightlightParams>,
     pub target_humidity_percent: Option<u8>,
@@ -71,6 +93,25 @@ pub struct Device {
     /// into music mode and power it on — an unacceptable side effect of moving
     /// a slider. So the value is held here and applied on the next style change.
     music_sensitivity: Option<u8>,
+
+    /// Whether the bridge last put this device into video (camera sync)
+    /// mode. Govee reports nothing for it: the Platform API's
+    /// `dreamViewToggle` state is empty and the IoT status keeps the last
+    /// colour and `mode` (H605C), so this latch is the only
+    /// record. `None` until the bridge has sent either direction.
+    video_mode: Option<bool>,
+
+    /// The last power command the bridge sent that the device has not
+    /// necessarily reported back: whether it asked for on, and when. The
+    /// Platform API and AWS IoT power commands return before the device's own
+    /// report catches up (the bridge polls the Platform API five seconds
+    /// later), so for that long the reported state still shows the old power
+    /// state. See [`Device::is_powered_off`].
+    power_command: Option<(bool, DateTime<Utc>)>,
+
+    /// The last colour or colour temperature the bridge sent, and when. It
+    /// is kept for the same reason as `power_command`.
+    color_command: Option<(PendingColor, DateTime<Utc>)>,
 }
 
 impl std::fmt::Display for Device {
@@ -448,6 +489,63 @@ impl Device {
     /// and by `clear_scene_if_light_powered_off` when the device reports the light off.
     pub fn set_active_scene(&mut self, scene: Option<&str>) {
         self.active_scene = scene.map(|s| s.to_string());
+        // Every path that reaches here wrote a colour, temperature or
+        // scene, and any of those leaves video mode (there is no off
+        // opcode). The video-mode path itself re-latches after this call.
+        if self.video_mode == Some(true) {
+            self.video_mode = Some(false);
+        }
+    }
+
+    /// Record that the bridge put the device into, or out of, video mode.
+    pub fn set_video_mode(&mut self, on: bool) {
+        self.video_mode = Some(on);
+    }
+
+    /// The bridge's own record of video mode; `None` until it has sent one.
+    pub fn video_mode(&self) -> Option<bool> {
+        self.video_mode
+    }
+
+    /// Record a power command the device accepted, so that the next command
+    /// can tell the light is off before the device has reported it.
+    pub fn set_power_command(&mut self, on: bool) {
+        self.power_command = Some((on, Utc::now()));
+    }
+
+    /// Record a colour or colour temperature command the device accepted. A
+    /// colour write also powers a light on, so that counts as a power command.
+    pub fn set_color_command(&mut self, color: PendingColor) {
+        let now = Utc::now();
+        self.color_command = Some((color, now));
+        self.power_command = Some((true, now));
+    }
+
+    /// Whether the device is off, from whichever is newer: its last explicit
+    /// report of power or the last power command the bridge sent it. `None`
+    /// when it has neither.
+    pub fn is_powered_off(&self) -> Option<bool> {
+        let observed = newest([
+            self.last_lan_device_status_update,
+            self.last_http_device_state_update,
+            self.last_iot_power_update,
+        ]);
+        match self.power_command {
+            Some((on, sent)) if observed.is_none_or(|seen| sent >= seen) => Some(!on),
+            _ => self.device_state().map(|state| !state.on),
+        }
+    }
+
+    /// The colour the bridge last sent, unless the device has reported a
+    /// colour since. `None` when the reported state is the one to use.
+    pub fn pending_color(&self) -> Option<PendingColor> {
+        let (color, sent) = self.color_command?;
+        let observed = newest([
+            self.last_lan_device_status_update,
+            self.last_http_device_state_update,
+            self.last_iot_color_update,
+        ]);
+        observed.is_none_or(|seen| sent >= seen).then_some(color)
     }
 
     /// Sensitivity to apply on the next `Music:` effect selection. The fallback
@@ -524,6 +622,20 @@ impl Device {
 
     pub fn pollable_via_lan(&self) -> bool {
         self.lan_device.is_some()
+    }
+
+    /// Whether the device has answered on the LAN lately. `lan_device` is a
+    /// discovery record that is never cleared, so on its own it only says
+    /// the device was once found there, and a UDP command to a device that
+    /// has gone quiet still "succeeds".
+    pub fn answers_on_lan(&self) -> bool {
+        self.lan_device.is_some()
+            && self
+                .last_lan_device_update
+                .into_iter()
+                .chain(self.last_lan_device_status_update)
+                .max()
+                .is_some_and(|heard| Utc::now() - heard < chrono::Duration::minutes(5))
     }
 
     pub fn pollable_via_iot(&self) -> bool {
@@ -712,6 +824,30 @@ mod test {
         assert_eq!(device.active_scene_name(), Some("Aurora"));
         device.set_active_scene(None);
         assert_eq!(device.active_scene_name(), None);
+    }
+
+    /// Govee reports nothing for the video mode, so the bridge's own latch is
+    /// the state: unknown until used, and any colour or scene write leaves it.
+    #[test]
+    fn video_mode_latch_is_cleared_by_a_colour_or_scene_write() {
+        let mut device = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2A");
+        assert_eq!(device.video_mode(), None);
+
+        device.set_video_mode(true);
+        assert_eq!(device.video_mode(), Some(true));
+
+        device.set_active_scene(Some("Aurora"));
+        assert_eq!(device.video_mode(), Some(false));
+
+        // Leaving video mode explicitly records "off", and a scene write while
+        // the mode is already off or unknown does not invent a state.
+        device.set_video_mode(false);
+        device.set_active_scene(None);
+        assert_eq!(device.video_mode(), Some(false));
+
+        let mut fresh = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2B");
+        fresh.set_active_scene(None);
+        assert_eq!(fresh.video_mode(), None);
     }
 
     /// Regression guard for the self-clear-on-animation bug: a status poll reporting a
