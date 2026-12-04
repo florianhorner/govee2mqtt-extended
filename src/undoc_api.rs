@@ -1632,21 +1632,25 @@ const REDACTED_DEVICE_LIST_KEYS: &[&str] = &[
 const WITHHELD_EMBEDDED_JSON: &str = "<redacted: malformed embedded JSON>";
 
 /// The device id embeds the device's BLE MAC address, and the BLE name ends
-/// with the last bytes of the same address.
+/// with the last bytes of the same address. `deviceId` is the account's own
+/// numeric id for the device: it carries no address, but it stays the same
+/// for the device in every response, so it identifies the device too.
 const DEVICE_ID_KEY: &str = "device";
+const DEVICE_NUMBER_KEY: &str = "deviceId";
 const BLE_NAME_KEY: &str = "bleName";
 
 /// Redacts the IoT topic, secret code, tokens, Wi-Fi network name, MAC
-/// addresses, device ids and BLE names in a raw device list JSON document,
-/// in place, so that `get_device_list_raw` output does not carry the
-/// credentials of the account's IoT channel or the identity of the owner's
-/// network and hardware. Device names and SKUs are left in.
+/// addresses, device ids (the `device` string and the numeric `deviceId`)
+/// and BLE names in a raw device list JSON document, in place, so that
+/// `get_device_list_raw` output does not carry the credentials of the
+/// account's IoT channel or the identity of the owner's network and
+/// hardware. Device names and SKUs are left in.
 ///
-/// A device id or BLE name is replaced by a numbered placeholder
-/// (`<redacted: device id 2>`), not a fixed one: within one document the
-/// same value gets the same number wherever it appears (the entry itself
-/// and the copy inside `deviceSettings`) and different values get
-/// different numbers, so entries can still be matched up. The numbers
+/// A device id, numeric device id or BLE name is replaced by a numbered
+/// placeholder (`<redacted: device id 2>`), not a fixed one: within one
+/// document the same value gets the same number wherever it appears (the
+/// entry itself and the copy inside `deviceSettings`) and different values
+/// get different numbers, so entries can still be matched up. The numbers
 /// follow the order of first appearance and say nothing about the values.
 /// An empty id has nothing to hide and is kept.
 ///
@@ -1663,7 +1667,16 @@ pub fn redact_device_list_json(value: &mut JsonValue) {
 #[derive(Default)]
 struct DeviceListRedactor {
     device_ids: HashMap<String, usize>,
+    device_numbers: HashMap<String, usize>,
     ble_names: HashMap<String, usize>,
+}
+
+/// Which numbered placeholder `number_identifier` writes.
+#[derive(Clone, Copy)]
+enum Identifier {
+    DeviceId,
+    DeviceNumber,
+    BleName,
 }
 
 impl DeviceListRedactor {
@@ -1674,9 +1687,11 @@ impl DeviceListRedactor {
                     if REDACTED_DEVICE_LIST_KEYS.contains(&key.as_str()) {
                         *child = JsonValue::String("<redacted>".to_string());
                     } else if key == DEVICE_ID_KEY {
-                        self.number_identifier(child, true);
+                        self.number_identifier(child, Identifier::DeviceId);
+                    } else if key == DEVICE_NUMBER_KEY {
+                        self.number_identifier(child, Identifier::DeviceNumber);
                     } else if key == BLE_NAME_KEY {
-                        self.number_identifier(child, false);
+                        self.number_identifier(child, Identifier::BleName);
                     } else {
                         self.redact(child);
                     }
@@ -1704,11 +1719,11 @@ impl DeviceListRedactor {
         }
     }
 
-    /// Replaces the value of a device id (`device_id`) or BLE name key with
-    /// its numbered placeholder. Null and empty values hold nothing to
+    /// Replaces the value of a device id, numeric device id or BLE name key
+    /// with its numbered placeholder. Null and empty values hold nothing to
     /// hide and stay as they are; a nested object or array is searched
     /// like any other value.
-    fn number_identifier(&mut self, value: &mut JsonValue, device_id: bool) {
+    fn number_identifier(&mut self, value: &mut JsonValue, kind: Identifier) {
         if matches!(value, JsonValue::Object(_) | JsonValue::Array(_)) {
             self.redact(value);
             return;
@@ -1722,10 +1737,10 @@ impl DeviceListRedactor {
         // The API writes ids in upper case, but a copy in another case is
         // still the same device.
         let key = raw.trim().to_ascii_uppercase();
-        let (numbers, what) = if device_id {
-            (&mut self.device_ids, "device id")
-        } else {
-            (&mut self.ble_names, "BLE name")
+        let (numbers, what) = match kind {
+            Identifier::DeviceId => (&mut self.device_ids, "device id"),
+            Identifier::DeviceNumber => (&mut self.device_numbers, "device number"),
+            Identifier::BleName => (&mut self.ble_names, "BLE name"),
         };
         let next = numbers.len() + 1;
         let number = *numbers.entry(key).or_insert(next);
@@ -3163,5 +3178,57 @@ mod test {
         assert_eq!(first["deviceName"], "Rice Cooker");
         assert_eq!(first["groupId"], 1001);
         assert_eq!(first_settings["cookMode"], 3);
+    }
+
+    /// The account's numeric `deviceId` is the same for a device in every
+    /// response, so it identifies the device even though it holds no
+    /// address. It gets a numbered placeholder too, the same number for the
+    /// same device wherever it appears, and a different one per device.
+    #[test]
+    fn device_list_redaction_replaces_the_numeric_device_id() {
+        let mut value = json!({
+            "devices": [
+                {
+                    "sku": "H7180",
+                    "deviceId": 10000001,
+                    "device": "47:13:CF:00:00:00:00:25",
+                    "deviceExt": {
+                        "deviceSettings": "{\"deviceId\":10000001,\"cookMode\":3}"
+                    }
+                },
+                {
+                    "sku": "H6072",
+                    "deviceId": 10000002,
+                    "device": "AA:BB:CC:DD:EE:FF:00:11"
+                },
+                {
+                    "sku": "H6058",
+                    "deviceId": null,
+                    "device": ""
+                }
+            ]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        for leaked in ["10000001", "10000002"] {
+            assert!(!dumped.contains(leaked), "{leaked} leaked: {dumped}");
+        }
+
+        let first = &value["devices"][0];
+        let second = &value["devices"][1];
+        let third = &value["devices"][2];
+        assert!(first["deviceId"].as_str().unwrap().starts_with("<redacted"));
+        assert_eq!(
+            first["deviceId"],
+            first["deviceExt"]["deviceSettings"]["deviceId"]
+        );
+        assert_ne!(first["deviceId"], second["deviceId"]);
+        assert_eq!(third["deviceId"], JsonValue::Null);
+
+        // The other fields of the entry are untouched.
+        assert_eq!(first["sku"], "H7180");
+        assert_eq!(first["deviceExt"]["deviceSettings"]["cookMode"], 3);
     }
 }
