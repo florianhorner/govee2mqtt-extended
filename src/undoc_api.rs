@@ -17,6 +17,7 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -914,8 +915,8 @@ impl GoveeUndocumentedApi {
         Ok(value.into_inner())
     }
 
-    pub async fn get_device_list(&self, token: &str) -> anyhow::Result<DevicesResponse> {
-        let response = reqwest::Client::builder()
+    fn device_list_request(&self, token: &str) -> anyhow::Result<reqwest::RequestBuilder> {
+        Ok(reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?
             .request(
@@ -928,15 +929,37 @@ impl GoveeUndocumentedApi {
             .header("clientType", "1")
             .header("iotVersion", "0")
             .header("timestamp", ms_timestamp())
-            .header("User-Agent", user_agent())
-            .send()
-            .await?;
+            .header("User-Agent", user_agent()))
+    }
+
+    pub async fn get_device_list(&self, token: &str) -> anyhow::Result<DevicesResponse> {
+        let response = self.device_list_request(token)?.send().await?;
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.invalidate_account_login();
         }
 
         let resp: DevicesResponse = http_response_body(response).await?;
+
+        Ok(resp)
+    }
+
+    /// Fetches the account device list as raw JSON instead of the typed
+    /// `DevicesResponse`. The typed structs silently drop fields they do
+    /// not model (in release builds), which is exactly the data needed
+    /// when capturing metadata for an unsupported device, eg:
+    /// <https://github.com/wez/govee2mqtt/issues/173>.
+    ///
+    /// Callers must pass the result through `redact_device_list_json`
+    /// before logging or printing it.
+    pub async fn get_device_list_raw(&self, token: &str) -> anyhow::Result<JsonValue> {
+        let response = self.device_list_request(token)?.send().await?;
+
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.invalidate_account_login();
+        }
+
+        let resp: JsonValue = http_response_body(response).await?;
 
         Ok(resp)
     }
@@ -1586,6 +1609,143 @@ fn embedded_json_with_policy<'de, T: DeserializeOwned, D: serde::de::Deserialize
             std::any::type_name::<T>()
         ))
     })
+}
+
+/// Keys in the account device list whose values grant control of, or
+/// identify, the account's AWS IoT channel, or identify the owner's Wi-Fi
+/// network and the device hardware: the IoT topic, secret code and tokens
+/// (kept in sync with the fields wrapped in `Redacted<..>` on the typed
+/// structs above), the Wi-Fi network name, and the Wi-Fi and BLE MAC
+/// addresses.
+const REDACTED_DEVICE_LIST_KEYS: &[&str] = &[
+    "topic",
+    "secretCode",
+    "token",
+    "accountTopic",
+    "wifiName",
+    "wifiMac",
+    "address",
+    "bleAddress",
+];
+
+/// Printed in place of an embedded-JSON string that does not parse.
+const WITHHELD_EMBEDDED_JSON: &str = "<redacted: malformed embedded JSON>";
+
+/// The device id embeds the device's BLE MAC address, and the BLE name ends
+/// with the last bytes of the same address. `deviceId` is the account's own
+/// numeric id for the device: it carries no address, but it stays the same
+/// for the device in every response, so it identifies the device too.
+const DEVICE_ID_KEY: &str = "device";
+const DEVICE_NUMBER_KEY: &str = "deviceId";
+const BLE_NAME_KEY: &str = "bleName";
+
+/// Redacts the IoT topic, secret code, tokens, Wi-Fi network name, MAC
+/// addresses, device ids (the `device` string and the numeric `deviceId`)
+/// and BLE names in a raw device list JSON document, in place, so that
+/// `get_device_list_raw` output does not carry the credentials of the
+/// account's IoT channel or the identity of the owner's network and
+/// hardware. Device names and SKUs are left in.
+///
+/// A device id, numeric device id or BLE name is replaced by a numbered
+/// placeholder (`<redacted: device id 2>`), not a fixed one: within one
+/// document the same value gets the same number wherever it appears (the
+/// entry itself and the copy inside `deviceSettings`) and different values
+/// get different numbers, so entries can still be matched up. The numbers
+/// follow the order of first appearance and say nothing about the values.
+/// An empty id has nothing to hide and is kept.
+///
+/// Embedded-JSON string fields (eg: `deviceExt.deviceSettings`) are
+/// expanded to objects so the redaction reaches inside them, wherever they
+/// sit, including inside arrays. A string that starts like a JSON object or
+/// array but does not parse cannot be searched for those keys, so it is
+/// withheld whole rather than printed as it is. Other strings are left
+/// untouched.
+pub fn redact_device_list_json(value: &mut JsonValue) {
+    DeviceListRedactor::default().redact(value);
+}
+
+#[derive(Default)]
+struct DeviceListRedactor {
+    device_ids: HashMap<String, usize>,
+    device_numbers: HashMap<String, usize>,
+    ble_names: HashMap<String, usize>,
+}
+
+/// Which numbered placeholder `number_identifier` writes.
+#[derive(Clone, Copy)]
+enum Identifier {
+    DeviceId,
+    DeviceNumber,
+    BleName,
+}
+
+impl DeviceListRedactor {
+    fn redact(&mut self, value: &mut JsonValue) {
+        match value {
+            JsonValue::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    if REDACTED_DEVICE_LIST_KEYS.contains(&key.as_str()) {
+                        *child = JsonValue::String("<redacted>".to_string());
+                    } else if key == DEVICE_ID_KEY {
+                        self.number_identifier(child, Identifier::DeviceId);
+                    } else if key == DEVICE_NUMBER_KEY {
+                        self.number_identifier(child, Identifier::DeviceNumber);
+                    } else if key == BLE_NAME_KEY {
+                        self.number_identifier(child, Identifier::BleName);
+                    } else {
+                        self.redact(child);
+                    }
+                }
+            }
+            JsonValue::Array(items) => {
+                for item in items {
+                    self.redact(item);
+                }
+            }
+            JsonValue::String(s) => {
+                let looks_embedded = matches!(s.trim_start().chars().next(), Some('{' | '['));
+                if !looks_embedded {
+                    return;
+                }
+                *value = match serde_json::from_str::<JsonValue>(s) {
+                    Ok(mut embedded) => {
+                        self.redact(&mut embedded);
+                        embedded
+                    }
+                    Err(_) => JsonValue::String(WITHHELD_EMBEDDED_JSON.to_string()),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// Replaces the value of a device id, numeric device id or BLE name key
+    /// with its numbered placeholder. Null and empty values hold nothing to
+    /// hide and stay as they are; a nested object or array is searched
+    /// like any other value.
+    fn number_identifier(&mut self, value: &mut JsonValue, kind: Identifier) {
+        if matches!(value, JsonValue::Object(_) | JsonValue::Array(_)) {
+            self.redact(value);
+            return;
+        }
+        let raw = match &*value {
+            JsonValue::Null => return,
+            JsonValue::String(s) if s.trim().is_empty() => return,
+            JsonValue::String(s) => s.clone(),
+            scalar => scalar.to_string(),
+        };
+        // The API writes ids in upper case, but a copy in another case is
+        // still the same device.
+        let key = raw.trim().to_ascii_uppercase();
+        let (numbers, what) = match kind {
+            Identifier::DeviceId => (&mut self.device_ids, "device id"),
+            Identifier::DeviceNumber => (&mut self.device_numbers, "device number"),
+            Identifier::BleName => (&mut self.ble_names, "BLE name"),
+        };
+        let next = numbers.len() + 1;
+        let number = *numbers.entry(key).or_insert(next);
+        *value = JsonValue::String(format!("<redacted: {what} {number}>"));
+    }
 }
 
 #[cfg(test)]
@@ -2780,5 +2940,295 @@ mod test {
             body["code"], "111222",
             "whitespace from email paste must be normalized end-to-end"
         );
+    }
+
+    /// Shaped like the H7180 account API entry captured in
+    /// <https://github.com/homebridge-plugins/homebridge-govee/issues/684>:
+    /// `deviceSettings` is JSON embedded in a string, with the IoT topic
+    /// and secret code inside it. The unknown `cookMode` field stands in
+    /// for the cooker-specific fields the typed parse would drop — they
+    /// are the whole point of the raw dump and must survive redaction.
+    #[test]
+    fn device_list_redaction_reaches_embedded_json_and_keeps_unknown_fields() {
+        let mut value = json!({
+            "devices": [{
+                "sku": "H7180",
+                "goodsType": 152,
+                "deviceExt": {
+                    "deviceSettings":
+                        "{\"topic\":\"GD/abc123\",\"secretCode\":\"sekrit\",\
+                         \"cookMode\":3,\"versionSoft\":\"1.00.17\"}",
+                    "lastDeviceData": "{\"online\":false}"
+                }
+            }]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let settings = &value["devices"][0]["deviceExt"]["deviceSettings"];
+        assert_eq!(settings["topic"], "<redacted>");
+        assert_eq!(settings["secretCode"], "<redacted>");
+        assert_eq!(settings["cookMode"], 3);
+        assert_eq!(settings["versionSoft"], "1.00.17");
+        assert_eq!(
+            value["devices"][0]["deviceExt"]["lastDeviceData"]["online"],
+            false
+        );
+    }
+
+    /// Only strings encoding a JSON object or array are expanded: version
+    /// strings and numeric-looking strings must come through verbatim, or
+    /// the dump would misrepresent what Govee actually sent.
+    #[test]
+    fn device_list_redaction_does_not_mangle_scalar_strings() {
+        let mut value = json!({
+            "versionHard": "1.02.00",
+            "spec": "152",
+            "message": "null"
+        });
+
+        redact_device_list_json(&mut value);
+
+        assert_eq!(value["versionHard"], "1.02.00");
+        assert_eq!(value["spec"], "152");
+        assert_eq!(value["message"], "null");
+    }
+
+    /// A string that looks like embedded JSON but does not parse (eg: a
+    /// truncated `deviceSettings`) cannot be searched for the topic and
+    /// secret code, so it is withheld whole instead of printed as it is.
+    #[test]
+    fn device_list_redaction_withholds_embedded_json_that_does_not_parse() {
+        let mut value = json!({
+            "devices": [{
+                "sku": "H7180",
+                "deviceExt": {
+                    "deviceSettings":
+                        "{\"topic\":\"GD/abc123\",\"secretCode\":\"sekrit\",\"cookMode\":3",
+                    "lastDeviceData": "[{\"topic\":\"GD/abc123\"",
+                    "extResources": "{\"skuUrl\":\"https://example.invalid/a.png\"}"
+                },
+                "versionHard": "1.02.00"
+            }]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        assert!(!dumped.contains("GD/abc123"), "topic leaked: {dumped}");
+        assert!(!dumped.contains("sekrit"), "secret code leaked: {dumped}");
+        let ext = &value["devices"][0]["deviceExt"];
+        assert_eq!(ext["deviceSettings"], "<redacted: malformed embedded JSON>");
+        assert_eq!(ext["lastDeviceData"], "<redacted: malformed embedded JSON>");
+        // Embedded JSON that does parse is still expanded and kept.
+        assert_eq!(
+            ext["extResources"]["skuUrl"],
+            "https://example.invalid/a.png"
+        );
+        assert_eq!(value["devices"][0]["versionHard"], "1.02.00");
+    }
+
+    /// Embedded JSON is not only found under an object key: a string inside
+    /// an array is expanded and redacted the same way.
+    #[test]
+    fn device_list_redaction_reaches_embedded_json_inside_arrays() {
+        let mut value = json!({
+            "rules": [
+                "{\"topic\":\"GD/abc123\",\"keep\":1}",
+                "{\"topic\":\"GD/abc123\""
+            ]
+        });
+
+        redact_device_list_json(&mut value);
+
+        assert_eq!(value["rules"][0]["topic"], "<redacted>");
+        assert_eq!(value["rules"][0]["keep"], 1);
+        assert_eq!(value["rules"][1], "<redacted: malformed embedded JSON>");
+    }
+
+    /// The Wi-Fi network name and the device and Wi-Fi MAC addresses
+    /// identify the owner's network and hardware, so they are redacted
+    /// like the IoT topic and secret code. SKUs and the fields the raw
+    /// dump exists to capture stay in.
+    #[test]
+    fn device_list_redaction_covers_wifi_name_and_mac_addresses() {
+        let mut value = json!({
+            "devices": [{
+                "sku": "H7180",
+                "device": "47:13:CF:00:00:00:00:25",
+                "deviceExt": {
+                    "deviceSettings":
+                        "{\"wifiName\":\"HomeNet\",\"address\":\"CF:00:00:00:00:25\",\
+                         \"wifiMac\":\"AA:BB:CC:DD:EE:FF\",\"cookMode\":3,\
+                         \"wifiSoftVersion\":\"2.05.08\"}"
+                }
+            }]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        assert!(!dumped.contains("HomeNet"), "Wi-Fi name leaked: {dumped}");
+        assert!(
+            !dumped.contains("AA:BB:CC:DD:EE:FF"),
+            "Wi-Fi MAC leaked: {dumped}"
+        );
+        let settings = &value["devices"][0]["deviceExt"]["deviceSettings"];
+        assert_eq!(settings["wifiName"], "<redacted>");
+        assert_eq!(settings["address"], "<redacted>");
+        assert_eq!(settings["wifiMac"], "<redacted>");
+        assert_eq!(settings["cookMode"], 3);
+        assert_eq!(settings["wifiSoftVersion"], "2.05.08");
+        assert_eq!(value["devices"][0]["sku"], "H7180");
+    }
+
+    /// The account device id embeds the device's BLE MAC address and the
+    /// BLE name ends with the last bytes of the same address, so both are
+    /// replaced. The replacement is a numbered placeholder rather than a
+    /// fixed one: the same device gets the same number wherever its id or
+    /// BLE name appears (the entry itself and the copy inside
+    /// `deviceSettings`), and different devices get different numbers, so
+    /// the dump can still be read entry by entry. An empty id has nothing
+    /// to hide and is kept as it is.
+    #[test]
+    fn device_list_redaction_replaces_device_ids_and_ble_names_with_stable_placeholders() {
+        let mut value = json!({
+            "devices": [
+                {
+                    "sku": "H7180",
+                    "device": "47:13:CF:00:00:00:00:25",
+                    "deviceName": "Rice Cooker",
+                    "groupId": 1001,
+                    "deviceExt": {
+                        "deviceSettings":
+                            "{\"device\":\"47:13:CF:00:00:00:00:25\",\
+                             \"bleName\":\"Govee_H7180_0025\",\"cookMode\":3}"
+                    }
+                },
+                {
+                    "sku": "H6072",
+                    "device": "AA:BB:CC:DD:EE:FF:00:11",
+                    "deviceName": "Floor Lamp",
+                    "deviceExt": {
+                        "deviceSettings":
+                            "{\"device\":\"aa:bb:cc:dd:ee:ff:00:11\",\
+                             \"bleName\":\"Govee_H6072_0011\"}"
+                    }
+                },
+                {
+                    "sku": "H6058",
+                    "device": "",
+                    "deviceName": "Table Lamp",
+                    "deviceExt": {
+                        "deviceSettings":
+                            "{\"device\":\"\",\"bleName\":\"Govee_H6058_163C\"}"
+                    }
+                }
+            ]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        for leaked in [
+            "47:13:CF:00:00:00:00:25",
+            "AA:BB:CC:DD:EE:FF:00:11",
+            "aa:bb:cc:dd:ee:ff:00:11",
+            "Govee_H7180_0025",
+            "Govee_H6072_0011",
+            "Govee_H6058_163C",
+            "0025",
+            "0011",
+            "163C",
+        ] {
+            assert!(!dumped.contains(leaked), "{leaked} leaked: {dumped}");
+        }
+
+        let first = &value["devices"][0];
+        let second = &value["devices"][1];
+        let third = &value["devices"][2];
+        let first_settings = &first["deviceExt"]["deviceSettings"];
+        let second_settings = &second["deviceExt"]["deviceSettings"];
+        let third_settings = &third["deviceExt"]["deviceSettings"];
+
+        // The same device matches itself, whatever the letter case of the
+        // copy, and differs from the other device.
+        assert!(first["device"].as_str().unwrap().starts_with("<redacted"));
+        assert_eq!(first["device"], first_settings["device"]);
+        assert_eq!(second["device"], second_settings["device"]);
+        assert_ne!(first["device"], second["device"]);
+        assert!(first_settings["bleName"]
+            .as_str()
+            .unwrap()
+            .starts_with("<redacted"));
+        assert_ne!(first_settings["bleName"], second_settings["bleName"]);
+        assert_ne!(first_settings["bleName"], first["device"]);
+
+        // An empty id has nothing to hide, and is not made to look like a
+        // device shared with another entry.
+        assert_eq!(third["device"], "");
+        assert_eq!(third_settings["device"], "");
+        assert!(third_settings["bleName"]
+            .as_str()
+            .unwrap()
+            .starts_with("<redacted"));
+
+        // Everything else the dump exists to capture stays in.
+        assert_eq!(first["sku"], "H7180");
+        assert_eq!(first["deviceName"], "Rice Cooker");
+        assert_eq!(first["groupId"], 1001);
+        assert_eq!(first_settings["cookMode"], 3);
+    }
+
+    /// The account's numeric `deviceId` is the same for a device in every
+    /// response, so it identifies the device even though it holds no
+    /// address. It gets a numbered placeholder too, the same number for the
+    /// same device wherever it appears, and a different one per device.
+    #[test]
+    fn device_list_redaction_replaces_the_numeric_device_id() {
+        let mut value = json!({
+            "devices": [
+                {
+                    "sku": "H7180",
+                    "deviceId": 10000001,
+                    "device": "47:13:CF:00:00:00:00:25",
+                    "deviceExt": {
+                        "deviceSettings": "{\"deviceId\":10000001,\"cookMode\":3}"
+                    }
+                },
+                {
+                    "sku": "H6072",
+                    "deviceId": 10000002,
+                    "device": "AA:BB:CC:DD:EE:FF:00:11"
+                },
+                {
+                    "sku": "H6058",
+                    "deviceId": null,
+                    "device": ""
+                }
+            ]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        for leaked in ["10000001", "10000002"] {
+            assert!(!dumped.contains(leaked), "{leaked} leaked: {dumped}");
+        }
+
+        let first = &value["devices"][0];
+        let second = &value["devices"][1];
+        let third = &value["devices"][2];
+        assert!(first["deviceId"].as_str().unwrap().starts_with("<redacted"));
+        assert_eq!(
+            first["deviceId"],
+            first["deviceExt"]["deviceSettings"]["deviceId"]
+        );
+        assert_ne!(first["deviceId"], second["deviceId"]);
+        assert_eq!(third["deviceId"], JsonValue::Null);
+
+        // The other fields of the entry are untouched.
+        assert_eq!(first["sku"], "H7180");
+        assert_eq!(first["deviceExt"]["deviceSettings"]["cookMode"], 3);
     }
 }
