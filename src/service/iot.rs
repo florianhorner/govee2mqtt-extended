@@ -18,6 +18,14 @@ pub struct IotClient {
     client: mosquitto_rs::Client,
 }
 
+#[cfg(test)]
+impl IotClient {
+    /// An IoT client over a broker the test controls.
+    pub(crate) fn from_client(client: mosquitto_rs::Client) -> Self {
+        Self { client }
+    }
+}
+
 impl IotClient {
     pub fn is_device_compatible(&self, device: &DeviceEntry) -> bool {
         device.device_ext.device_settings.topic.is_some()

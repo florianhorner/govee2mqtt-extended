@@ -78,6 +78,14 @@ pub struct Device {
     /// colour and `mode` (H605C), so this latch is the only
     /// record. `None` until the bridge has sent either direction.
     video_mode: Option<bool>,
+
+    /// The last power command the bridge sent that the device has not
+    /// necessarily reported back: whether it asked for on, and when. The
+    /// Platform API and AWS IoT power commands return before the device's own
+    /// report catches up (the bridge polls the Platform API five seconds
+    /// later), so for that long the reported state still shows the old power
+    /// state. See [`Device::is_powered_off`].
+    power_command: Option<(bool, DateTime<Utc>)>,
 }
 
 impl std::fmt::Display for Device {
@@ -473,6 +481,23 @@ impl Device {
         self.video_mode
     }
 
+    /// Record a power command the device accepted, so that the next command
+    /// can tell the light is off before the device has reported it.
+    pub fn set_power_command(&mut self, on: bool) {
+        self.power_command = Some((on, Utc::now()));
+    }
+
+    /// Whether the device is off, from whichever is newer: its last report or
+    /// the last power command the bridge sent it. `None` when it has neither.
+    pub fn is_powered_off(&self) -> Option<bool> {
+        match (self.power_command, self.device_state()) {
+            (Some((on, sent)), Some(reported)) if sent >= reported.updated => Some(!on),
+            (Some((on, _)), None) => Some(!on),
+            (_, Some(reported)) => Some(!reported.on),
+            (None, None) => None,
+        }
+    }
+
     /// Sensitivity to apply on the next `Music:` effect selection. The fallback
     /// is the Platform API's own default, so an untouched install sends exactly
     /// what it sent before the preference existed.
@@ -547,6 +572,20 @@ impl Device {
 
     pub fn pollable_via_lan(&self) -> bool {
         self.lan_device.is_some()
+    }
+
+    /// Whether the device has answered on the LAN lately. `lan_device` is a
+    /// discovery record that is never cleared, so on its own it only says
+    /// the device was once found there, and a UDP command to a device that
+    /// has gone quiet still "succeeds".
+    pub fn answers_on_lan(&self) -> bool {
+        self.lan_device.is_some()
+            && self
+                .last_lan_device_update
+                .into_iter()
+                .chain(self.last_lan_device_status_update)
+                .max()
+                .is_some_and(|heard| Utc::now() - heard < chrono::Duration::minutes(5))
     }
 
     pub fn pollable_via_iot(&self) -> bool {

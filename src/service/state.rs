@@ -382,6 +382,16 @@ impl State {
         anyhow::bail!("Unable to use Platform API to control {device}");
     }
 
+    /// Note a power command the Platform API or AWS IoT accepted. Neither
+    /// updates the stored state before it returns (the LAN path waits for the
+    /// device's own reply), so the next command in the queue would still read
+    /// the old power state. A device that is not stored is left alone.
+    async fn record_power_command(&self, device: &Device, on: bool) {
+        if let Some(stored) = self.devices_by_id.lock().await.get_mut(&device.id) {
+            stored.set_power_command(on);
+        }
+    }
+
     pub async fn device_light_power_on(
         self: &Arc<Self>,
         device: &Device,
@@ -415,6 +425,7 @@ impl State {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} light power state");
                     iot.set_power_state(&info.entry, on).await?;
+                    self.record_power_command(device, on).await;
                     return Ok(());
                 }
             }
@@ -424,6 +435,7 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} light {instance_name} state");
                 client.set_toggle_state(info, instance_name, on).await?;
+                self.record_power_command(device, on).await;
                 return Ok(());
             }
         }
@@ -448,6 +460,7 @@ impl State {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} power state");
                     iot.set_power_state(&info.entry, on).await?;
+                    self.record_power_command(device, on).await;
                     return Ok(());
                 }
             }
@@ -457,6 +470,7 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} power state");
                 client.set_power_state(info, on).await?;
+                self.record_power_command(device, on).await;
                 return Ok(());
             }
         }
@@ -1005,27 +1019,37 @@ impl State {
     /// movie style, full saturation. The Platform API's `dreamViewToggle`
     /// answers 400 "The device does not has DreamView" on the H605C even
     /// though the device advertises the capability, so the BLE-style frame
-    /// rides `ptReal`: over the LAN when the device answers there (sent
-    /// twice, UDP has no acknowledgement), otherwise over the AWS IoT
-    /// session, which is the route verified on the H605C. Leaving the mode
-    /// is any colour write: see `device_leave_video_mode`.
+    /// rides `ptReal`: over the LAN when the device has answered there
+    /// lately (sent twice, UDP has no acknowledgement), otherwise over the
+    /// AWS IoT session, which is the route verified on the H605C. A device
+    /// whose LAN record has gone quiet still gets the LAN frame when there
+    /// is no IoT session to carry it. Leaving the mode is any colour write:
+    /// see `device_leave_video_mode`.
     pub async fn device_set_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let encoded = crate::ble::video_mode_command(true, false, 100).base64();
 
-        if let Some(lan_dev) = &device.lan_device {
-            log::info!("Using LAN API to set {device} video mode");
-            lan_dev.send_real(encoded.clone()).await?;
-            sleep(Duration::from_millis(300)).await;
-            lan_dev.send_real(encoded).await?;
-            return self.latch_video_mode_on(device).await;
-        }
+        let iot = self
+            .get_iot_client()
+            .await
+            .filter(|_| device.undoc_device_info.is_some());
 
-        if let Some(iot) = self.get_iot_client().await {
-            if let Some(info) = &device.undoc_device_info {
-                log::info!("Using IoT API to set {device} video mode");
-                iot.send_real(&info.entry, encoded).await?;
+        if let Some(lan_dev) = &device.lan_device {
+            // A UDP send succeeds with nobody listening, so a device that
+            // has gone quiet on the LAN is left to the IoT session when
+            // there is one.
+            if iot.is_none() || device.answers_on_lan() {
+                log::info!("Using LAN API to set {device} video mode");
+                lan_dev.send_real(encoded.clone()).await?;
+                sleep(Duration::from_millis(300)).await;
+                lan_dev.send_real(encoded).await?;
                 return self.latch_video_mode_on(device).await;
             }
+        }
+
+        if let (Some(iot), Some(info)) = (iot, &device.undoc_device_info) {
+            log::info!("Using IoT API to set {device} video mode");
+            iot.send_real(&info.entry, encoded).await?;
+            return self.latch_video_mode_on(device).await;
         }
 
         anyhow::bail!(
@@ -1062,10 +1086,16 @@ impl State {
     /// The power state is read from the stored device, not from `device`:
     /// callers hold a clone taken before they acquire the per-device permit,
     /// so a light switched off while the command queued still reads on there.
+    /// A power-off the Platform API or IoT accepted but the device has not
+    /// reported yet counts too (see `Device::is_powered_off`). The light is
+    /// switched off again through the whole-device power switch, because a
+    /// device whose `type` the Platform API leaves out has no light-only
+    /// power command.
     pub async fn device_leave_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let stored = self.device_by_id(&device.id).await;
-        let state = stored.as_ref().unwrap_or(device).device_state();
-        let was_powered_off = matches!(&state, Some(state) if !state.on);
+        let current = stored.as_ref().unwrap_or(device);
+        let state = current.device_state();
+        let was_powered_off = current.is_powered_off() == Some(true);
 
         match state {
             Some(state) if state.kelvin != 0 => {
@@ -1086,7 +1116,7 @@ impl State {
             .set_video_mode(false);
 
         let restored_power = if was_powered_off {
-            self.device_light_power_on(device, false).await
+            self.device_power_on(device, false).await
         } else {
             Ok(())
         };
