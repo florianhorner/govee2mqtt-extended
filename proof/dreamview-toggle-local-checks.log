@@ -33,3 +33,44 @@ test ble::test::video_mode::whole_screen_movie_full_saturation ... ok
 test ble::test::video_mode::part_screen_game_style ... ok
 test ble::test::video_mode::saturation_is_clamped_to_100 ... ok
 test service::device::test::video_mode_latch_is_cleared_by_a_colour_or_scene_write ... ok
+
+== re-run after the review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 0f460bc.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 368 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.44s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 369 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.51s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::hass::tests::lan_video_mode_write_publishes_the_latched_switch_state ... ok
+test service::hass::tests::dream_view_toggle_publishes_its_latch_and_resets_when_unknown ... ok
+
+== the same tests against the tree without the fix ==
+$ cargo test --all -- lan_video_mode_write_publishes dream_view_toggle_publishes
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 366 filtered out
+(lan_video_mode_write_publishes_the_latched_switch_state: nothing published on the
+Dream View Toggle state topic, expected ON; dream_view_toggle_publishes_its_latch_and_resets_when_unknown:
+nothing published with the latch unknown, expected None)
