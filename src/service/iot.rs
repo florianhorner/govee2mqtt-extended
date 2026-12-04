@@ -483,7 +483,11 @@ async fn run_iot_subscriber(
                                 let mut device = state.device_mut(sku, device_id).await;
                                 merge_iot_packet(&mut device, sku, &packet);
                             }
-                            state.notify_of_state_change(device_id).await?;
+                            // One device's discovery or state publish failing
+                            // must not end IoT updates for every other device.
+                            if let Err(err) = state.notify_of_state_change(device_id).await {
+                                log::error!("Updating {device_id} after IoT packet: {err:#}");
+                            }
                         }
                     }
                     Err(err) => {
@@ -528,6 +532,42 @@ async fn run_iot_subscriber(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn purifier_mode_packet_does_not_turn_its_nightlight_off() {
+        for nightlight_on in [false, true] {
+            let fixture: serde_json::Value =
+                serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+            let info: crate::platform_api::HttpDeviceInfo =
+                serde_json::from_value(fixture["data"][0].clone()).unwrap();
+            let mut device = Device::new(&info.sku, &info.device);
+            device.set_http_device_info(info);
+            device.set_http_device_state(crate::platform_api::HttpDeviceState {
+                sku: device.sku.clone(),
+                device: device.id.clone(),
+                capabilities: vec![crate::platform_api::DeviceCapabilityState {
+                    kind: crate::platform_api::DeviceCapabilityKind::OnOff,
+                    instance: "nightlightToggle".to_string(),
+                    state: serde_json::json!({"value": i32::from(nightlight_on)}),
+                }],
+            });
+            let observed = device.last_http_device_state_update.unwrap();
+            let packet: Packet = serde_json::from_value(serde_json::json!({
+                "sku": "H7124", "device": device.id, "cmd": "status",
+                "state": {"onOff": 1, "mode": 5}
+            }))
+            .unwrap();
+
+            merge_iot_packet(&mut device, "H7124", &packet);
+            device.last_iot_device_status_update = Some(observed + chrono::Duration::seconds(1));
+            let state = device.device_state().unwrap();
+            assert_eq!(state.source, "AWS IoT API");
+            assert!(state.on);
+            assert_eq!(state.light_on, Some(nightlight_on));
+            assert_eq!(state.mode, Some(5));
+            assert_eq!(device.last_http_device_state_update, Some(observed));
+        }
+    }
 
     /// Trimmed from a live H607C `cmd:"status"` push (2026-08-04 capture,
     /// proof/pr38-runtime-iot-trace.log): `mode` rides at the top level of

@@ -2,7 +2,8 @@ use crate::ble::NotifyHumidifierNightlightParams;
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
 use crate::platform_api::{
-    DeviceCapability, DeviceCapabilityState, DeviceType, HttpDeviceInfo, HttpDeviceState,
+    DeviceCapability, DeviceCapabilityKind, DeviceCapabilityState, DeviceType, HttpDeviceInfo,
+    HttpDeviceState,
 };
 use crate::service::quirks::{resolve_quirk, Quirk, BULB};
 use crate::service::state::SceneCatalogCache;
@@ -27,6 +28,11 @@ pub struct Device {
 
     pub http_device_info: Option<HttpDeviceInfo>,
     pub last_http_device_update: Option<DateTime<Utc>>,
+    /// When Govee sent the Platform device list that last reported this
+    /// device (milliseconds since the Unix epoch). Discovery removes a
+    /// control only after two such lists in a row leave it out; a cached
+    /// copy of the same list keeps the same time.
+    pub http_device_list_fetched_at_ms: Option<u64>,
 
     pub http_device_state: Option<HttpDeviceState>,
     pub last_http_device_state_update: Option<DateTime<Utc>>,
@@ -50,6 +56,11 @@ pub struct Device {
     pub humidifier_param_by_mode: HashMap<u8, u8>,
 
     pub last_polled: Option<DateTime<Utc>>,
+    /// Consecutive Platform poll attempts without a successful response.
+    pub platform_poll_failures: u32,
+    /// Earliest time the next Platform poll may start after a failed or
+    /// in-flight attempt. Cleared by a successful poll.
+    pub platform_poll_retry_at: Option<DateTime<Utc>>,
 
     /// The scene the bridge last applied to this device. Govee never reports the
     /// live scene, so this is the bridge's own record. Cleared only when the bridge
@@ -207,6 +218,22 @@ impl Device {
         self.last_polled.replace(Utc::now());
     }
 
+    /// Record a Platform poll attempt before sending it. Until a success
+    /// clears it, retries back off from 60 seconds up to the poll interval.
+    pub fn note_platform_poll_attempt(&mut self) {
+        self.platform_poll_failures = self.platform_poll_failures.saturating_add(1);
+        let exponent = self.platform_poll_failures.saturating_sub(1).min(10);
+        let delay = (chrono::Duration::seconds(60) * (1i32 << exponent))
+            .min(self.preferred_poll_interval());
+        self.platform_poll_retry_at = Some(Utc::now() + delay);
+    }
+
+    pub fn note_platform_poll_success(&mut self) {
+        self.platform_poll_failures = 0;
+        self.platform_poll_retry_at = None;
+        self.set_last_polled();
+    }
+
     pub fn set_nightlight_state(&mut self, params: NotifyHumidifierNightlightParams) {
         self.nightlight_state.replace(params);
     }
@@ -242,7 +269,19 @@ impl Device {
     pub fn set_iot_device_status(&mut self, status: LanDeviceStatus) {
         self.iot_device_status.replace(status);
         self.last_iot_device_status_update.replace(Utc::now());
-        self.clear_scene_if_light_powered_off(self.compute_iot_device_state());
+        // Without a native nightlight report, an appliance IoT packet says
+        // nothing about the light: master power is separate, and the nightlight
+        // state it carries over from the last Platform poll is not new evidence.
+        // Clearing on it would drop a scene the bridge applied after that poll;
+        // the next Platform poll clears it if the light is really off.
+        let carried_nightlight = self.device_type() != DeviceType::Light
+            && self.nightlight_state.is_none()
+            && self
+                .compute_http_device_state()
+                .is_some_and(|state| state.light_on.is_some());
+        if !carried_nightlight {
+            self.clear_scene_if_light_powered_off(self.compute_iot_device_state());
+        }
     }
 
     pub fn set_http_device_info(&mut self, info: HttpDeviceInfo) {
@@ -272,17 +311,37 @@ impl Device {
         let updated = self.last_iot_device_status_update?;
         let status = self.iot_device_status.as_ref()?;
 
+        // Most appliance IoT packets omit their separate nightlight. Keep its
+        // last Platform observation (power, brightness and colour) until the
+        // next poll; the master's power state says nothing about the light.
+        let platform_nightlight =
+            if self.device_type() != DeviceType::Light && self.nightlight_state.is_none() {
+                self.compute_http_device_state()
+                    .filter(|state| state.light_on.is_some())
+            } else {
+                None
+            };
+
         Some(DeviceState {
             on: status.on,
             light_on: if self.device_type() == DeviceType::Light {
                 Some(status.on)
             } else {
-                self.nightlight_state.as_ref().map(|s| s.on)
+                self.nightlight_state
+                    .as_ref()
+                    .map(|s| s.on)
+                    .or_else(|| platform_nightlight.as_ref().and_then(|s| s.light_on))
             },
             online: None,
-            brightness: status.brightness,
-            color: status.color,
-            kelvin: status.color_temperature_kelvin,
+            brightness: platform_nightlight
+                .as_ref()
+                .map_or(status.brightness, |s| s.brightness),
+            color: platform_nightlight
+                .as_ref()
+                .map_or(status.color, |s| s.color),
+            kelvin: platform_nightlight
+                .as_ref()
+                .map_or(status.color_temperature_kelvin, |s| s.kelvin),
             scene: self.active_scene.clone(),
             mode: status.mode,
             mode_updated: status.mode.and(self.last_iot_mode_update),
@@ -427,6 +486,18 @@ impl Device {
     /// Returns the full cached scene catalog metadata, if available
     pub fn scene_catalog_cache(&self) -> Option<&SceneCatalogCache> {
         self.scene_catalog_cache.as_ref()
+    }
+
+    pub(crate) fn cached_scene_names(&self) -> Vec<String> {
+        crate::service::state::sort_and_dedup_scenes(
+            self.scene_catalog_cache()
+                .into_iter()
+                .flat_map(|cache| &cache.categories)
+                .flat_map(|category| &category.scenes)
+                .filter(|scene| !scene.name.is_empty())
+                .map(|scene| scene.name.clone())
+                .collect(),
+        )
     }
 
     /// Caches the scene catalog for this device
@@ -651,6 +722,21 @@ impl Device {
         false
     }
 
+    /// Whether the device can have scenes: it lists a scene or mode
+    /// capability, or its Platform metadata is unknown.
+    pub fn may_have_scenes(&self) -> bool {
+        self.http_device_info.as_ref().is_none_or(|info| {
+            info.capabilities.iter().any(|cap| {
+                matches!(
+                    cap.kind,
+                    DeviceCapabilityKind::DynamicScene
+                        | DeviceCapabilityKind::DynamicSetting
+                        | DeviceCapabilityKind::Mode
+                )
+            })
+        })
+    }
+
     pub fn supports_rgb(&self) -> bool {
         if let Some(quirk) = self.resolve_quirk() {
             return quirk.supports_rgb;
@@ -691,6 +777,146 @@ impl Device {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn purifier_with_nightlight(nightlight_on: Option<bool>) -> Device {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let info: HttpDeviceInfo = serde_json::from_value(fixture["data"][0].clone()).unwrap();
+        let mut device = Device::new(&info.sku, &info.device);
+        device.set_http_device_info(info);
+        if let Some(on) = nightlight_on {
+            device.set_http_device_state(HttpDeviceState {
+                sku: device.sku.clone(),
+                device: device.id.clone(),
+                capabilities: vec![DeviceCapabilityState {
+                    kind: crate::platform_api::DeviceCapabilityKind::OnOff,
+                    instance: "nightlightToggle".to_string(),
+                    state: serde_json::json!({"value": i32::from(on)}),
+                }],
+            });
+        }
+        device
+    }
+
+    #[test]
+    fn appliance_iot_preserves_both_platform_nightlight_values() {
+        for nightlight_on in [false, true] {
+            let mut device = purifier_with_nightlight(Some(nightlight_on));
+            let observed = device.last_http_device_state_update.unwrap();
+            device.set_iot_device_status(status_with_mode(None));
+            device.last_iot_device_status_update = Some(observed + chrono::Duration::seconds(1));
+
+            let state = device.device_state().unwrap();
+            assert_eq!(state.source, "AWS IoT API");
+            assert_eq!(state.light_on, Some(nightlight_on));
+            assert_eq!(device.last_http_device_state_update, Some(observed));
+        }
+    }
+
+    #[test]
+    fn appliance_iot_keeps_platform_nightlight_brightness_and_colour() {
+        let mut device = purifier_with_nightlight(Some(true));
+        let caps = &mut device.http_device_state.as_mut().unwrap().capabilities;
+        caps.push(DeviceCapabilityState {
+            kind: crate::platform_api::DeviceCapabilityKind::Range,
+            instance: "brightness".to_string(),
+            state: serde_json::json!({"value": 40}),
+        });
+        caps.push(DeviceCapabilityState {
+            kind: crate::platform_api::DeviceCapabilityKind::ColorSetting,
+            instance: "colorRgb".to_string(),
+            state: serde_json::json!({"value": 0x00ff8000}),
+        });
+        let platform = device.compute_http_device_state().unwrap();
+        assert_eq!(platform.brightness, 40);
+
+        // An IoT packet without nightlight fields carries zero brightness
+        // and black; the Platform values must win until the next poll.
+        device.set_iot_device_status(status_with_mode(None));
+        let state = device.compute_iot_device_state().unwrap();
+        assert_eq!(state.light_on, Some(true));
+        assert_eq!(state.brightness, platform.brightness);
+        assert_eq!(state.color, platform.color);
+        assert_eq!(state.kelvin, platform.kelvin);
+    }
+
+    #[test]
+    fn appliance_iot_update_keeps_a_scene_applied_after_the_last_poll() {
+        // The last poll saw the nightlight off; a scene applied since then
+        // must survive an IoT packet that says nothing about the nightlight.
+        let mut device = purifier_with_nightlight(Some(false));
+        device.set_active_scene(Some("Aurora"));
+        device.set_iot_device_status(status_with_mode(Some(5)));
+        assert_eq!(device.active_scene_name(), Some("Aurora"));
+
+        // The next Platform poll that still reports the light off clears it.
+        let platform = device.http_device_state.clone().unwrap();
+        device.set_http_device_state(platform);
+        assert_eq!(device.active_scene_name(), None);
+    }
+
+    #[test]
+    fn appliance_without_a_nightlight_observation_keeps_it_unknown() {
+        let mut device = purifier_with_nightlight(None);
+        device.set_iot_device_status(status_with_mode(None));
+        assert_eq!(device.compute_iot_device_state().unwrap().light_on, None);
+    }
+
+    #[test]
+    fn native_humidifier_nightlight_report_overrides_platform_fallback() {
+        for native_on in [false, true] {
+            let mut device = purifier_with_nightlight(Some(!native_on));
+            device.sku = "H7160".to_string();
+            device.http_device_info.as_mut().unwrap().device_type = DeviceType::Humidifier;
+            device.set_nightlight_state(NotifyHumidifierNightlightParams {
+                on: native_on,
+                ..Default::default()
+            });
+            device.set_iot_device_status(status_with_mode(None));
+            assert_eq!(
+                device.compute_iot_device_state().unwrap().light_on,
+                Some(native_on)
+            );
+        }
+    }
+
+    #[test]
+    fn light_iot_power_still_overrides_any_platform_or_nightlight_cache() {
+        for on in [false, true] {
+            let mut device = purifier_with_nightlight(Some(!on));
+            device.http_device_info.as_mut().unwrap().device_type = DeviceType::Light;
+            device.set_nightlight_state(NotifyHumidifierNightlightParams {
+                on: !on,
+                ..Default::default()
+            });
+            let mut status = status_with_mode(None);
+            status.on = on;
+            device.set_iot_device_status(status);
+            assert_eq!(
+                device.compute_iot_device_state().unwrap().light_on,
+                Some(on)
+            );
+        }
+    }
+
+    #[test]
+    fn appliance_master_power_off_preserves_scene_while_nightlight_is_on() {
+        let mut device = purifier_with_nightlight(Some(true));
+        device.set_active_scene(Some("Aurora"));
+        let mut status = status_with_mode(None);
+        status.on = false;
+        device.set_iot_device_status(status);
+        assert_eq!(device.active_scene_name(), Some("Aurora"));
+        assert_eq!(
+            device.compute_iot_device_state().unwrap().light_on,
+            Some(true)
+        );
+
+        let mut platform = device.http_device_state.clone().unwrap();
+        platform.capabilities[0].state = serde_json::json!({"value": 0});
+        device.set_http_device_state(platform);
+        assert_eq!(device.active_scene_name(), None);
+    }
 
     #[test]
     fn name_compute() {

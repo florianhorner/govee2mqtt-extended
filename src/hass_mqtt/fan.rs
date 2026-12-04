@@ -14,7 +14,7 @@ use crate::hass_mqtt::command_routes::{
     instantiate_route, CommandTopic, FAN_COMMAND_ROUTE, FAN_SET_PERCENTAGE_ROUTE,
     SET_WORK_MODE_ROUTE, SWITCH_COMMAND_ROUTE,
 };
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::{discovery_config, DiscoveryConfig, EntityInstance};
 use crate::hass_mqtt::work_mode::{ParsedWorkMode, SpeedAxis};
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, topic_safe_id, HassClient, IdParameter};
@@ -107,12 +107,21 @@ impl Fan {
     /// Missing or unparseable `workMode` metadata still yields an on/off-only
     /// fan when platform metadata and `powerSwitch` are present. Returning an
     /// error would cost the device its switch and sensors too, because
-    /// `enumerate_all_entites` drops the whole device's scratch entity list.
+    /// `publish_device_discovery` drops the whole device's entity list when
+    /// enumeration fails.
     /// Upstream wez/govee2mqtt#713 is exactly this case: an H1310 ceiling fan
     /// has a power toggle and no usable `workMode`, and must gain a working
     /// on/off fan rather than lose everything. `Ok(None)` is reserved for a
     /// missing platform description or missing power switch.
     pub async fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Option<Self>> {
+        if !device.is_controllable()
+            || !matches!(
+                device.device_type(),
+                crate::platform_api::DeviceType::Fan | crate::platform_api::DeviceType::AirPurifier
+            )
+        {
+            return Ok(None);
+        }
         let Some(info) = &device.http_device_info else {
             return Ok(None);
         };
@@ -123,7 +132,6 @@ impl Fan {
         }
 
         let id = topic_safe_id(device);
-        let use_iot = device.iot_api_supported() && state.get_iot_client().await.is_some();
 
         // Only H7124 changes fan-power semantics. Other models keep the
         // switch route so existing MQTT automations still reach master power.
@@ -241,7 +249,9 @@ impl Fan {
                 },
                 command_topic,
                 state_topic: format!("gv2mqtt/fan/{id}/state"),
-                optimistic: !use_iot,
+                // Only device observations update HA; accepting a publish does
+                // not establish that Govee accepted the requested setting.
+                optimistic: false,
                 percentage_command_topic,
                 percentage_state_topic,
                 speed_range_min: speed_range_max.map(|_| SPEED_RANGE_MIN),
@@ -359,8 +369,8 @@ impl Fan {
 
 #[async_trait]
 impl EntityInstance for Fan {
-    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
-        publish_entity_config("fan", state, client, &self.fan.base, &self.fan).await
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("fan", &self.fan.base, &self.fan)
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -544,6 +554,9 @@ pub async fn mqtt_fan_command(
     };
     log::info!("mqtt_fan_command: {id}: {command}");
     let device = state.resolve_device_for_control(&id).await?;
+    Fan::new(&device, &state)
+        .await?
+        .context("device does not expose a fan entity")?;
     fan_power(&state, &device, on).await
 }
 
@@ -555,11 +568,10 @@ pub async fn mqtt_fan_set_percentage(
     log::info!("mqtt_fan_set_percentage: {id}: {ordinal}");
     let device = state.resolve_device_for_control(&id).await?;
 
-    // `with_device` fails when there is no workMode capability at all, but an
-    // on/off-only fan can still legitimately receive ordinal 0.
-    let axis = ParsedWorkMode::with_device(&device)
-        .ok()
-        .and_then(|work_modes| work_modes.classify_fan_controls().axis);
+    let fan = Fan::new(&device, &state)
+        .await?
+        .context("device does not expose a fan entity")?;
+    let axis = fan.axis;
 
     match fan_speed_action(axis.as_ref(), ordinal)? {
         FanSpeedAction::PowerOff => fan_power(&state, &device, false).await,
@@ -672,6 +684,7 @@ mod test {
         power: bool,
         nightlight: Option<JsonValue>,
         work_mode: i64,
+        mode_value: i64,
         requests: Vec<(String, JsonValue)>,
         fail: Option<&'static str>,
     }
@@ -718,8 +731,9 @@ mod test {
                     Json(json!({"code": 400, "msg": "test read failure"})),
                 );
             }
-            let payload =
+            let mut payload =
                 power_readback(backend.power, backend.nightlight.clone(), backend.work_mode);
+            payload["capabilities"][1]["state"]["value"]["modeValue"] = json!(backend.mode_value);
             (
                 StatusCode::OK,
                 Json(
@@ -744,6 +758,10 @@ mod test {
             } else if instance == "nightlightToggle" && backend.fail != Some(instance) {
                 backend.nightlight = Some(value.clone());
             }
+            if instance == "workMode" && backend.fail != Some(instance) {
+                backend.work_mode = value["workMode"].as_i64().unwrap();
+                backend.mode_value = value["modeValue"].as_i64().unwrap();
+            }
             if backend.fail == Some(instance) || backend.fail == Some("both-controls") {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -761,6 +779,7 @@ mod test {
             power,
             nightlight: Some(json!(u8::from(nightlight))),
             work_mode: 1,
+            mode_value: 1,
             requests: vec![],
             fail: None,
         }));
@@ -1008,6 +1027,127 @@ mod test {
 
     /// H7111's speeds live in one mode's own value range, so the fan advertises
     /// an 8-step percentage plus the remaining modes as presets.
+    #[tokio::test]
+    async fn fan_discovery_never_assumes_a_command_succeeded() {
+        for sku in ["H7111", "H7121"] {
+            assert_eq!(
+                config_for(&device_from_fixture(sku)).await["optimistic"],
+                false
+            );
+        }
+        assert_eq!(config_for(&h7124()).await["optimistic"], false);
+    }
+
+    async fn observed_fan(fixture: &PowerFixture) -> anyhow::Result<Vec<FanPublish>> {
+        let device = fixture.state.resolve_device_read_only(DEVICE_ID).await?;
+        let fan = Fan::new(&device, &fixture.state).await?.context("fan")?;
+        let parsed = ParsedWorkMode::with_device(&device)?;
+        Ok(fan.state_publishes(
+            device.device_state().map(|state| state.on),
+            Fan::reported_work_mode(&device),
+            Some(&parsed),
+        ))
+    }
+
+    #[tokio::test]
+    async fn sleep_sends_one_mode_command_without_power_or_speed_steps() -> anyhow::Result<()> {
+        let fixture = power_fixture(true, false).await?;
+        crate::hass_mqtt::humidifier::mqtt_device_set_work_mode(
+            Payload("Sleep".to_string()),
+            Params(IdParameter {
+                id: DEVICE_ID.into(),
+            }),
+            State(fixture.state.clone()),
+        )
+        .await?;
+        assert_eq!(
+            fixture.backend.lock().await.requests,
+            vec![("workMode".into(), json!({"workMode": 5, "modeValue": 0}))]
+        );
+        fixture
+            .state
+            .poll_platform_api(&fixture.state.resolve_device_read_only(DEVICE_ID).await?)
+            .await?;
+        let publishes = observed_fan(&fixture).await?;
+        assert!(publishes.contains(&FanPublish::PresetMode("Sleep".into())));
+        assert!(publishes.contains(&FanPublish::Percentage("None".into())));
+        assert!(publishes.contains(&FanPublish::Power("ON")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn speed_requests_change_reported_state_only_after_observation() -> anyhow::Result<()> {
+        for fail in [false, true] {
+            let fixture = power_fixture(true, false).await?;
+            // Establish an observation of Low, independent of pending commands.
+            fixture
+                .state
+                .poll_platform_api(&fixture.state.resolve_device_read_only(DEVICE_ID).await?)
+                .await?;
+            let before = observed_fan(&fixture).await?;
+            assert!(before.contains(&FanPublish::Percentage("1".into())));
+            if fail {
+                fixture.backend.lock().await.fail = Some("workMode");
+            }
+            let result = mqtt_fan_set_percentage(
+                Payload(3),
+                Params(IdParameter {
+                    id: DEVICE_ID.into(),
+                }),
+                State(fixture.state.clone()),
+            )
+            .await;
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(
+                observed_fan(&fixture).await?,
+                before,
+                "a requested speed is not a device observation"
+            );
+            fixture
+                .state
+                .poll_platform_api(&fixture.state.resolve_device_read_only(DEVICE_ID).await?)
+                .await?;
+            let expected = if fail { "1" } else { "3" };
+            assert!(observed_fan(&fixture)
+                .await?
+                .contains(&FanPublish::Percentage(expected.into())));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_non_fan_cannot_use_fan_power_or_percentage_routes() -> anyhow::Result<()> {
+        for sku in ["H7141", "H7131"] {
+            let state = empty_state();
+            let device = device_from_fixture(sku);
+            *state.device_mut(sku, DEVICE_ID).await = device.clone();
+            assert!(Fan::new(&device, &state).await?.is_none());
+            for ordinal in [0, 1] {
+                let error = mqtt_fan_set_percentage(
+                    Payload(ordinal),
+                    Params(IdParameter {
+                        id: DEVICE_ID.into(),
+                    }),
+                    State(state.clone()),
+                )
+                .await
+                .expect_err("other appliance must not get fan controls");
+                assert!(error.to_string().contains("does not expose a fan"));
+            }
+            let error = mqtt_fan_command(
+                Payload("ON".into()),
+                Params(IdParameter {
+                    id: DEVICE_ID.into(),
+                }),
+                State(state.clone()),
+            )
+            .await
+            .expect_err("other appliance must not get fan power");
+            assert!(error.to_string().contains("does not expose a fan"));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn range_shape_advertises_percentage_and_presets() {
         let json = config_for(&device_from_fixture("H7111")).await;

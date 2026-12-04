@@ -3,7 +3,7 @@ use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::command_routes::{
     instantiate_route, HUMIDIFIER_SET_MODE_ROUTE, HUMIDIFIER_SET_TARGET_ROUTE, SWITCH_COMMAND_ROUTE,
 };
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::{discovery_config, DiscoveryConfig, EntityInstance};
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
 use crate::platform_api::{DeviceParameters, DeviceType, IntegerRange};
 use crate::service::device::Device as ServiceDevice;
@@ -58,8 +58,6 @@ pub struct Humidifier {
 impl Humidifier {
     pub async fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
         let _quirk = device.resolve_quirk();
-        let use_iot = device.iot_api_supported() && state.get_iot_client().await.is_some();
-        let optimistic = !use_iot;
 
         let device_class = if device.device_type() == DeviceType::Humidifier {
             Some("humidifier")
@@ -139,7 +137,7 @@ impl Humidifier {
                 mode_state_topic,
                 modes,
                 state_topic,
-                optimistic,
+                optimistic: false,
             },
             device_id: device.id.to_string(),
             state: state.clone(),
@@ -149,15 +147,8 @@ impl Humidifier {
 
 #[async_trait]
 impl EntityInstance for Humidifier {
-    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
-        publish_entity_config(
-            "humidifier",
-            state,
-            client,
-            &self.humidifier.base,
-            &self.humidifier,
-        )
-        .await
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("humidifier", &self.humidifier.base, &self.humidifier)
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
@@ -277,9 +268,8 @@ pub async fn mqtt_humidifier_set_target(
             if let Some(cap) = info.capability_by_instance("humidity") {
                 state.device_control(&device, cap, percent).await?;
 
-                // We're running in optimistic mode; stash
-                // the last set value so that we can report it
-                // to hass
+                // Preserve the acknowledged target for subsequent reports.
+                // Device power and mode still come from observed state.
                 state
                     .device_mut(&device.sku, &device.id)
                     .await
@@ -348,6 +338,10 @@ mod test {
             .await
             .expect("a plain humidifier device must build");
         let cfg = &entity.humidifier;
+        assert!(
+            !cfg.optimistic,
+            "failed delivery must not become local HA state"
+        );
         let id = topic_safe_id(&device);
 
         assert_eq!(

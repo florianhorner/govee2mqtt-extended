@@ -1,7 +1,9 @@
 use crate::commands::serve::POLL_INTERVAL;
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::humidifier::DEVICE_CLASS_HUMIDITY;
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::platform_api::DeviceCapability;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, topic_safe_id, topic_safe_string, HassClient};
@@ -56,6 +58,10 @@ pub struct GlobalFixedDiagnostic {
 
 #[async_trait]
 impl EntityInstance for GlobalFixedDiagnostic {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("sensor", &self.sensor.base, &self.sensor)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
     }
@@ -290,6 +296,10 @@ impl CapabilitySensor {
 
 #[async_trait]
 impl EntityInstance for CapabilitySensor {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("sensor", &self.sensor.base, &self.sensor)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
     }
@@ -383,6 +393,10 @@ impl DeviceStatusDiagnostic {
 
 #[async_trait]
 impl EntityInstance for DeviceStatusDiagnostic {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("sensor", &self.sensor.base, &self.sensor)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
     }
@@ -472,11 +486,16 @@ impl SceneInfoSensor {
 
 #[async_trait]
 impl EntityInstance for SceneInfoSensor {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("sensor", &self.sensor.base, &self.sensor)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await?;
 
-        // Publish scene catalog as retained MQTT message during registration (once),
-        // not on every state change. HA automations can subscribe to this topic.
+        // Publish the scene catalog as a retained MQTT message whenever this
+        // config goes out (registration, or first announcement at runtime),
+        // not on every state change. HA automations can subscribe to it.
         if let Some(device) = self.state.device_by_id(&self.device_id).await {
             let catalog = self
                 .state

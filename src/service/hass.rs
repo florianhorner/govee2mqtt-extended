@@ -1,15 +1,20 @@
 use crate::hass_mqtt::climate::mqtt_set_temperature;
 use crate::hass_mqtt::command_routes::{
-    device_id_segment, CommandTopic, FAN_COMMAND_ROUTE, FAN_SET_PERCENTAGE_ROUTE,
-    HUMIDIFIER_SET_MODE_ROUTE, HUMIDIFIER_SET_TARGET_ROUTE, LIGHT_COMMAND_ROUTE,
-    LIGHT_SEGMENT_COMMAND_ROUTE, MUSIC_SENSITIVITY_CLEAR_ROUTE, MUSIC_SENSITIVITY_COMMAND_ROUTE,
-    NUMBER_COMMAND_ROUTE, ONECLICK_ROUTE, PURGE_CACHES_ROUTE, REQUEST_PLATFORM_DATA_ROUTE,
-    SCENE_NEXT_ROUTE, SCENE_PREV_ROUTE, SET_MODE_SCENE_ROUTE, SET_MUSIC_PALETTE_ROUTE,
-    SET_TEMPERATURE_ROUTE, SET_WORK_MODE_ROUTE, SWITCH_COMMAND_ROUTE,
+    canonical_entity_command_topic, device_id_segment, CommandTopic, FAN_COMMAND_ROUTE,
+    FAN_SET_PERCENTAGE_ROUTE, HUMIDIFIER_SET_MODE_ROUTE, HUMIDIFIER_SET_TARGET_ROUTE,
+    LIGHT_COMMAND_ROUTE, LIGHT_SEGMENT_COMMAND_ROUTE, MUSIC_SENSITIVITY_CLEAR_ROUTE,
+    MUSIC_SENSITIVITY_COMMAND_ROUTE, NUMBER_COMMAND_ROUTE, ONECLICK_ROUTE, PURGE_CACHES_ROUTE,
+    REQUEST_PLATFORM_DATA_ROUTE, SCENE_NEXT_ROUTE, SCENE_PREV_ROUTE, SET_MODE_SCENE_ROUTE,
+    SET_MUSIC_PALETTE_ROUTE, SET_TEMPERATURE_ROUTE, SET_WORK_MODE_ROUTE, SWITCH_COMMAND_ROUTE,
 };
-use crate::hass_mqtt::enumerator::{enumerate_all_entites, enumerate_entities_for_device};
+use crate::hass_mqtt::enumerator::{
+    enumerate_command_entities_for_device, enumerate_entities_for_device,
+    enumerate_global_entities, enumerate_scenes,
+};
 use crate::hass_mqtt::humidifier::{mqtt_device_set_work_mode, mqtt_humidifier_set_target};
-use crate::hass_mqtt::instance::EntityList;
+use crate::hass_mqtt::instance::{
+    DiscoveryPublisher, DiscoveryRegistry, EntityInstance, EntityList,
+};
 use crate::hass_mqtt::number::mqtt_number_command;
 use crate::hass_mqtt::select::mqtt_set_mode_scene;
 use crate::lan_api::DeviceColor;
@@ -146,6 +151,63 @@ async fn bind_mqtt_command_routes(
 }
 
 type MqttDispatchTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+async fn ensure_entity_command_is_advertised(
+    state: &StateHandle,
+    topic: &str,
+) -> anyhow::Result<()> {
+    if canonical_entity_command_topic(topic, "").is_none() {
+        return Ok(());
+    }
+    let label = device_id_segment(topic).context("entity command has no device id")?;
+    let device = state.resolve_device_read_only(label).await?;
+    let device_id = topic_safe_id(&device);
+    let canonical = canonical_entity_command_topic(topic, &device_id)
+        .context("entity command route could not be normalized")?;
+    let mut entities = EntityList::new();
+    if let Err(err) = enumerate_command_entities_for_device(&device, state, &mut entities).await {
+        // One malformed capability must not block every control of the
+        // device, power included; the handlers still validate their input.
+        log::warn!("Cannot check which controls {device} offers, passing {topic} on: {err:#}");
+        return Ok(());
+    }
+    // An incomplete list skipped a control that Home Assistant keeps, so a
+    // missing topic is not proof that the device lacks it.
+    if !entities.is_complete() {
+        log::debug!("Controls of {device} are incomplete, passing {topic} on");
+        return Ok(());
+    }
+    let advertised = entities.command_topics()?.into_iter().any(|advertised| {
+        canonical_entity_command_topic(&advertised, &device_id).as_deref()
+            == Some(canonical.as_str())
+    });
+    // The gate sees only cached scene names, which a purge or a failed
+    // lookup empties while Home Assistant still shows the select. Only a
+    // device with a scene or mode capability can have that select, and
+    // Govee rejects a scene name the device does not have.
+    let scene_select_cold = device.device_type() != DeviceType::Light
+        && device.cached_scene_names().is_empty()
+        && canonical == SET_MODE_SCENE_ROUTE.replace(":id", &device_id)
+        && device.may_have_scenes();
+    anyhow::ensure!(
+        advertised || scene_select_cold,
+        "device does not advertise MQTT command {topic}"
+    );
+    Ok(())
+}
+
+async fn dispatch_entity_command<F, Fut>(
+    state: &StateHandle,
+    topic: &str,
+    dispatch: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    ensure_entity_command_is_advertised(state, topic).await?;
+    dispatch().await
+}
 
 /// Reserve MQTT command order before the command futures are spawned.
 ///
@@ -349,22 +411,69 @@ impl HassArguments {
 #[derive(Clone)]
 pub struct HassClient {
     client: Client,
+    discovery: Arc<DiscoveryRegistry>,
+}
+
+#[async_trait::async_trait]
+impl DiscoveryPublisher for HassClient {
+    async fn publish_discovery(
+        &self,
+        entity: &(dyn EntityInstance + Send + Sync),
+        state: &StateHandle,
+        _registration: bool,
+    ) -> anyhow::Result<()> {
+        // One path for registration and later announcements, so an entity
+        // that publishes more than its config (the retained scene catalog)
+        // does so whenever its config goes out.
+        entity.publish_config(state, self).await?;
+        // Avoid flooding Home Assistant, and give it time to subscribe to a
+        // new entity's state topic before its state goes out.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(())
+    }
+
+    async fn remove_discovery(&self, topic: &str) -> anyhow::Result<()> {
+        self.client
+            .publish(topic, "", QoS::AtMostOnce, true)
+            .await?;
+        Ok(())
+    }
+
+    async fn announce_available(&self) -> anyhow::Result<()> {
+        self.publish(availability_topic(), "online")
+            .await
+            .context("online -> availability_topic")
+    }
 }
 
 impl HassClient {
     async fn register_with_hass(&self, state: &StateHandle) -> anyhow::Result<()> {
-        let entities = enumerate_all_entites(state).await?;
-
-        // Register the configs
-        log::trace!("register_with_hass: register entities");
-        entities.publish_config(state, self).await?;
+        let mut globals = EntityList::new();
+        enumerate_global_entities(state, &mut globals).await?;
+        enumerate_scenes(state, &mut globals).await?;
+        {
+            let _permit = self.discovery.acquire("gv2mqtt").await;
+            self.discovery
+                .refresh(&globals, state, self, true, None)
+                .await?;
+        }
+        let mut count = globals.len();
+        for device in state.devices().await {
+            match self
+                .publish_device_discovery(&device, state, true, false)
+                .await
+            {
+                Ok(published) => count += published,
+                Err(error) => log::error!("Skipping discovery for device {device}: {error:#}"),
+            }
+        }
 
         // Allow hass extra time to register the entities before
         // we mark them as available
-        let delay = tokio::time::Duration::from_millis((10 * entities.len()) as u64);
+        let delay = tokio::time::Duration::from_millis((10 * count) as u64);
         log::info!(
             "Wait {delay:?} for hass to settle on {} entity configs",
-            entities.len()
+            count
         );
         tokio::time::sleep(delay).await;
 
@@ -376,7 +485,12 @@ impl HassClient {
 
         // report initial state
         log::trace!("register_with_hass: reporting state");
-        entities.notify_state(self).await.context("notify_state")?;
+        globals.notify_state(self).await.context("notify_state")?;
+        for device in state.devices().await {
+            if let Err(error) = self.advise_hass_of_light_state(&device, state).await {
+                log::error!("Skipping state for device {device}: {error:#}");
+            }
+        }
 
         log::trace!("register_with_hass: done");
 
@@ -426,11 +540,54 @@ impl HassClient {
         device: &ServiceDevice,
         state: &StateHandle,
     ) -> anyhow::Result<()> {
-        let mut entities = EntityList::new();
-        enumerate_entities_for_device(device, state, &mut entities).await?;
-        entities.notify_state(self).await?;
-
+        self.publish_device_discovery(device, state, false, true)
+            .await?;
         Ok(())
+    }
+
+    /// Whether a published control of this device waits for a later device
+    /// list to confirm its removal.
+    pub async fn has_pending_removal(&self, device_id: &str) -> bool {
+        let identifier = format!("gv2mqtt-{}", topic_safe_device_id(device_id));
+        self.discovery.has_pending_removal(&identifier).await
+    }
+
+    async fn publish_device_discovery(
+        &self,
+        device: &ServiceDevice,
+        state: &StateHandle,
+        force: bool,
+        notify: bool,
+    ) -> anyhow::Result<usize> {
+        let identifier = format!("gv2mqtt-{}", topic_safe_id(device));
+        // A caller can wait behind a newer metadata update. Re-read only
+        // after taking this permit so stale snapshots cannot republish over it.
+        let (_permit, current) = self
+            .discovery
+            .current_device(state, &identifier, &device.id)
+            .await;
+        let Some(device) = current else {
+            return Ok(0);
+        };
+        if force {
+            // Home Assistant may have lost every config. Mark them stale
+            // first, so a failed enumeration cannot leave them unsent once
+            // the device enumerates again.
+            self.discovery.mark_stale(&identifier).await;
+        }
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, state, &mut entities).await?;
+        let refreshed = self
+            .discovery
+            .refresh(&entities, state, self, force, Some(&identifier))
+            .await;
+        if notify {
+            // A failed discovery publish is retried on the next update; the
+            // state of entities Home Assistant already knows still goes out.
+            entities.notify_state(self).await?;
+        }
+        refreshed?;
+        Ok(entities.len())
     }
 }
 
@@ -447,7 +604,11 @@ pub fn topic_safe_string(s: &str) -> String {
 }
 
 pub fn topic_safe_id(device: &ServiceDevice) -> String {
-    let mut id = device.id.to_string();
+    topic_safe_device_id(&device.id)
+}
+
+fn topic_safe_device_id(device_id: &str) -> String {
+    let mut id = device_id.to_string();
     id.retain(|c| c != ':');
     id.retain(|c| c != ' ');
     id
@@ -938,7 +1099,14 @@ async fn run_mqtt_loop(
                     .send(MqttDispatchRequest {
                         topic,
                         task: Box::pin(async move {
-                            if let Err(err) = router.dispatch(msg.clone(), dispatch_state).await {
+                            let topic = msg.topic.clone();
+                            if let Err(err) =
+                                dispatch_entity_command(&dispatch_state, &topic, || async {
+                                    router.dispatch(msg.clone(), dispatch_state.clone()).await?;
+                                    Ok(())
+                                })
+                                .await
+                            {
                                 log::error!("While dispatching {msg:?}: {err:#}");
                             }
                         }),
@@ -1022,6 +1190,7 @@ pub async fn spawn_hass_integration(
     state
         .set_hass_client(HassClient {
             client: client.clone(),
+            discovery: Arc::default(),
         })
         .await;
 
@@ -1069,6 +1238,390 @@ mod tests {
     use crate::platform_api::{
         DeviceCapability, DeviceCapabilityKind, DeviceParameters, EnumOption,
     };
+
+    async fn state_with_fixture_device(sku: &str) -> (StateHandle, ServiceDevice) {
+        let source = if sku == "H7124" {
+            include_str!("../../test-data/purifier-h7124.json")
+        } else {
+            include_str!("../../test-data/list_devices_issue4.json")
+        };
+        let data: serde_json::Value = serde_json::from_str(source).unwrap();
+        let mut info: crate::platform_api::HttpDeviceInfo = serde_json::from_value(
+            data["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|value| value["sku"] == sku)
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        info.device_name = "Fixture appliance".to_string();
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        {
+            let mut device = state.device_mut(&info.sku, &info.device).await;
+            device.set_http_device_info(info);
+        }
+        let device = state
+            .resolve_device_read_only("Fixture appliance")
+            .await
+            .unwrap();
+        (state, device)
+    }
+
+    async fn state_with_kettle() -> (StateHandle, ServiceDevice) {
+        let work_mode: DeviceCapability =
+            serde_json::from_str(include_str!("../../test-data/work-mode-issue-100.json")).unwrap();
+        let info = crate::platform_api::HttpDeviceInfo {
+            sku: "H7173".to_string(),
+            device: "AA:BB:CC:DD:EE:FF:11:22".to_string(),
+            device_name: "Fixture kettle".to_string(),
+            device_type: crate::platform_api::DeviceType::Kettle,
+            capabilities: vec![work_mode],
+        };
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .device_mut(&info.sku, &info.device)
+            .await
+            .set_http_device_info(info.clone());
+        let device = state.device_by_id(&info.device).await.unwrap();
+        (state, device)
+    }
+
+    /// Every control the bridge advertises must be accepted by the command
+    /// gate, and every work-mode value it offers must pass the value check.
+    /// A rejection is only logged, so a failure here is a silently dead
+    /// control in Home Assistant.
+    #[tokio::test]
+    async fn every_advertised_control_passes_the_gate_and_value_checks() {
+        let mut fixtures = vec![state_with_kettle().await];
+        for sku in [
+            "H7124", "H7111", "H7141", "H7131", "H7121", "H6052", "H6059", "H6057", "H618A",
+            "H70B1",
+        ] {
+            fixtures.push(state_with_fixture_device(sku).await);
+        }
+        let mut gated = 0;
+        let mut values = 0;
+        for (state, device) in fixtures {
+            let mut entities = EntityList::new();
+            enumerate_command_entities_for_device(&device, &state, &mut entities)
+                .await
+                .unwrap();
+            let number_prefix = format!("gv2mqtt/number/{}/command/", topic_safe_id(&device));
+            for payload in entities.discovery_payloads().unwrap() {
+                let object = payload.as_object().unwrap();
+                for (name, value) in object {
+                    if name != "command_topic" && !name.ends_with("_command_topic") {
+                        continue;
+                    }
+                    let topic = value.as_str().unwrap();
+                    ensure_entity_command_is_advertised(&state, topic)
+                        .await
+                        .unwrap_or_else(|error| panic!("{} {topic}: {error:#}", device.sku));
+                    gated += 1;
+                }
+                let Some(route) = payload["command_topic"]
+                    .as_str()
+                    .and_then(|topic| topic.strip_prefix(&number_prefix))
+                else {
+                    continue;
+                };
+                let (mode_name, work_mode) = route.rsplit_once('/').unwrap();
+                let work_mode: i64 = work_mode.parse().unwrap();
+                let offered: Vec<i64> = if let Some(press) = payload["payload_press"].as_str() {
+                    vec![press.parse().unwrap()]
+                } else {
+                    ["min", "max"]
+                        .iter()
+                        .map(|key| payload[*key].as_f64().unwrap() as i64)
+                        .collect()
+                };
+                for value in offered {
+                    crate::hass_mqtt::number::validate_work_mode_command(
+                        &device, mode_name, work_mode, value,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("{} {route} value {value}: {error:#}", device.sku)
+                    });
+                    values += 1;
+                }
+            }
+        }
+        assert!(gated > 30, "only {gated} command topics checked");
+        assert!(values > 5, "only {values} work-mode values checked");
+    }
+
+    #[tokio::test]
+    async fn command_gate_accepts_real_fan_switch_and_preset_controls_through_aliases() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        let id = topic_safe_id(&device);
+        for alias in [
+            id.to_ascii_lowercase(),
+            device.id.clone(),
+            device.computed_name(),
+            "Fixture appliance".to_string(),
+        ] {
+            for topic in [
+                format!("gv2mqtt/fan/{alias}/command"),
+                format!("gv2mqtt/fan/{alias}/set-percentage"),
+                format!("gv2mqtt/switch/{alias}/command/powerSwitch"),
+                format!("gv2mqtt/switch/{alias}/command/nightlightToggle"),
+                format!("gv2mqtt/{alias}/set-work-mode"),
+                format!("gv2mqtt/number/{alias}/command/sleep/5"),
+            ] {
+                ensure_entity_command_is_advertised(&state, &topic)
+                    .await
+                    .unwrap_or_else(|error| panic!("{topic}: {error:#}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn command_gate_rejects_wrong_device_and_unadvertised_controls_before_dispatch() {
+        let (state, device) = state_with_fixture_device("H7141").await;
+        let id = topic_safe_id(&device);
+        for topic in [
+            format!("gv2mqtt/fan/{id}/set-percentage"),
+            format!("gv2mqtt/fan/{id}/command"),
+            format!("gv2mqtt/switch/{id}/command/missingToggle"),
+            format!("gv2mqtt/number/{id}/command/unknownMode/999"),
+            "gv2mqtt/fan/missing-device/set-percentage".to_string(),
+        ] {
+            let called = std::sync::atomic::AtomicBool::new(false);
+            let result = dispatch_entity_command(&state, &topic, || async {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+            assert!(result.is_err(), "{topic}");
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst), "{topic}");
+        }
+    }
+
+    #[tokio::test]
+    async fn command_gate_reads_current_capabilities_after_a_metadata_change() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        let speed = format!("gv2mqtt/fan/{}/set-percentage", topic_safe_id(&device));
+        ensure_entity_command_is_advertised(&state, &speed)
+            .await
+            .unwrap();
+        {
+            let mut current = state.device_mut(&device.sku, &device.id).await;
+            current
+                .http_device_info
+                .as_mut()
+                .unwrap()
+                .capabilities
+                .retain(|cap| cap.instance != "workMode");
+        }
+        assert!(ensure_entity_command_is_advertised(&state, &speed)
+            .await
+            .is_err());
+        ensure_entity_command_is_advertised(
+            &state,
+            &format!("gv2mqtt/fan/{}/command", topic_safe_id(&device)),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_passes_power_on_when_an_unrelated_capability_is_malformed() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        {
+            let mut current = state.device_mut(&device.sku, &device.id).await;
+            current
+                .http_device_info
+                .as_mut()
+                .unwrap()
+                .capabilities
+                .push(DeviceCapability {
+                    kind: crate::platform_api::DeviceCapabilityKind::TemperatureSetting,
+                    instance: "targetTemperature".to_string(),
+                    parameters: Some(crate::platform_api::DeviceParameters::Struct {
+                        fields: vec![],
+                    }),
+                    alarm_type: None,
+                    event_state: None,
+                });
+        }
+        let current = state.device_by_id(&device.id).await.unwrap();
+        let mut entities = EntityList::new();
+        assert!(
+            enumerate_command_entities_for_device(&current, &state, &mut entities)
+                .await
+                .is_err(),
+            "the fixture must break enumeration"
+        );
+        ensure_entity_command_is_advertised(
+            &state,
+            &format!(
+                "gv2mqtt/switch/{}/command/powerSwitch",
+                topic_safe_id(&device)
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_accepts_the_scene_select_with_or_without_cached_scenes() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        let topic = format!("gv2mqtt/{}/set-mode-scene", topic_safe_id(&device));
+        // After a purge or a failed lookup Home Assistant still shows the
+        // select, but the gate has no scene names.
+        assert!(device.cached_scene_names().is_empty());
+        ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap();
+
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(crate::service::state::SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![crate::service::state::SceneCatalogCategory {
+                    name: "All".to_string(),
+                    scenes: vec![crate::service::state::SceneCatalogEntry {
+                        name: "Aurora".to_string(),
+                        icon_urls: vec![],
+                        hint: None,
+                    }],
+                }],
+            });
+        ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_passes_a_kept_number_whose_bounds_were_skipped() {
+        let (state, device) = state_with_fixture_device("H7124").await;
+        let mut info = device.http_device_info.clone().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        json["parameters"]["fields"][1]["options"][0]["options"] = serde_json::json!([
+            {"name": "Low", "value": 16_777_217},
+            {"name": "High", "value": 16_777_219}
+        ]);
+        *cap = serde_json::from_value(json).unwrap();
+        state
+            .device_mut(&info.sku, &info.device)
+            .await
+            .set_http_device_info(info);
+        let topic = format!(
+            "gv2mqtt/number/{}/command/gearmode/1",
+            topic_safe_id(&device)
+        );
+        ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_gate_refuses_the_scene_select_without_a_scene_capability() {
+        let (state, device) = state_with_fixture_device("H7141").await;
+        let topic = format!("gv2mqtt/{}/set-mode-scene", topic_safe_id(&device));
+        assert!(device.cached_scene_names().is_empty());
+        let err = ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("does not advertise"));
+    }
+
+    /// The scene buttons are advertised only for colour lights, so a
+    /// mistyped `scene-next` for an appliance must not cycle its scenes.
+    #[tokio::test]
+    async fn command_gate_refuses_scene_buttons_for_a_device_without_them() {
+        let (state, humidifier) = state_with_fixture_device("H7141").await;
+        for route in ["scene-next", "scene-prev"] {
+            let topic = format!("gv2mqtt/{}/{route}", topic_safe_id(&humidifier));
+            let mut called = false;
+            let err = dispatch_entity_command(&state, &topic, || async {
+                called = true;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("does not advertise"), "{route}");
+            assert!(!called, "{route} must not reach the handler");
+        }
+    }
+
+    #[tokio::test]
+    async fn command_gate_preserves_explicit_advanced_routes() {
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        for topic in [
+            "gv2mqtt/fixture/set-music-palette",
+            "gv2mqtt/purge-caches",
+            "gv2mqtt/fixture/request-platform-data",
+        ] {
+            let mut called = false;
+            dispatch_entity_command(&state, topic, || async {
+                called = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(called);
+        }
+    }
+
+    #[tokio::test]
+    async fn command_gate_does_not_fetch_uncached_scenes_for_purifier_or_lan_light() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let received = requests.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                received.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+        let (state, purifier) = state_with_fixture_device("H7124").await;
+        state
+            .set_platform_client(crate::platform_api::GoveeApiClient::new_for_test(
+                "test-key", url,
+            ))
+            .await;
+        assert!(purifier.scene_catalog_cache().is_none());
+        let light = {
+            let mut light = state.device_mut("H6073", "AA:BB:CC:DD:EE:FF:11:22").await;
+            let light_id = light.id.clone();
+            light.set_lan_device(
+                serde_json::from_value(serde_json::json!({
+                    "sku": "H6073", "device": light_id, "ip": "127.0.0.1",
+                    "bleVersionHard": "", "bleVersionSoft": "",
+                    "wifiVersionHard": "", "wifiVersionSoft": ""
+                }))
+                .unwrap(),
+            );
+            light.clone()
+        };
+        for topic in [
+            format!("gv2mqtt/fan/{}/set-percentage", topic_safe_id(&purifier)),
+            format!("gv2mqtt/light/{}/command", topic_safe_id(&light)),
+        ] {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                ensure_entity_command_is_advertised(&state, &topic),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
 
     #[test]
     fn test_camel_case_ascii() {
@@ -1851,6 +2404,7 @@ mod tests {
             .expect("registered music sensitivity route");
         let client = HassClient {
             client: Client::with_auto_id().expect("mosquitto client"),
+            discovery: Arc::default(),
         };
 
         assert!(state.devices().await.is_empty());

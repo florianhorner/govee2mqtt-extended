@@ -3,7 +3,9 @@ use crate::hass_mqtt::command_routes::{
     instantiate_route, CommandTopic, MUSIC_SENSITIVITY_CLEAR_ROUTE, NUMBER_COMMAND_ROUTE,
     REQUEST_PLATFORM_DATA_ROUTE, SCENE_NEXT_ROUTE, SCENE_PREV_ROUTE, SWITCH_COMMAND_ROUTE,
 };
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::platform_api::DeviceCapability;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{
@@ -193,6 +195,10 @@ impl ButtonConfig {
 
 #[async_trait]
 impl EntityInstance for ButtonConfig {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("button", &self.base, &self)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         publish_entity_config("button", state, client, &self.base, self).await
     }
