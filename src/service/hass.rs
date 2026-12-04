@@ -2607,6 +2607,112 @@ mod tests {
         }
     }
 
+    /// A device with a quiet LAN record and no AWS IoT session (an API-key
+    /// install) still has the Platform API. The generic setters would try the
+    /// LAN record first and give up when it does not answer, so leaving video
+    /// mode goes around it.
+    #[tokio::test]
+    async fn leaving_video_mode_uses_the_platform_api_when_the_lan_record_is_stale() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, captured) = capture_server();
+        let state = tv_backlight_on_platform(&base_url, Some(false)).await;
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            device.set_lan_device(crate::lan_api::LanDevice {
+                ip: "127.0.0.2".parse().expect("loopback address"),
+                device: TV_BACKLIGHT_ID.to_string(),
+                sku: "H605C".to_string(),
+                ble_version_hard: String::new(),
+                ble_version_soft: String::new(),
+                wifi_version_hard: String::new(),
+                wifi_version_soft: String::new(),
+            });
+            device.last_lan_device_update =
+                Some(chrono::Utc::now() - chrono::Duration::minutes(30));
+            device.set_video_mode(true);
+        }
+        let device = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .expect("device is in the state map");
+        let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        let result = state.device_leave_video_mode(&device).await;
+
+        assert_eq!(
+            platform_controls_after(&captured, before),
+            vec![
+                ("colorRgb".to_string(), serde_json::json!(0xff0000)),
+                ("powerSwitch".to_string(), serde_json::json!(0)),
+            ],
+            "the colour write and the power-off must go over the Platform API"
+        );
+        result.expect("leaving video mode succeeds");
+        assert_eq!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .and_then(|d| d.video_mode()),
+            Some(false)
+        );
+    }
+
+    /// A colour or colour temperature sent over the Platform API is not in
+    /// the stored state until the bridge polls five seconds later, and it
+    /// powers the light on. Leaving video mode right after must write that
+    /// colour back, not the older reported one, and must not switch off a
+    /// light the colour write has just switched on.
+    #[tokio::test]
+    async fn leaving_video_mode_restores_a_colour_the_device_has_not_reported() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, captured) = capture_server();
+        for temperature in [false, true] {
+            let state = tv_backlight_on_platform(&base_url, Some(false)).await;
+            state
+                .device_mut("H605C", TV_BACKLIGHT_ID)
+                .await
+                .set_video_mode(true);
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+            if temperature {
+                state.device_set_color_temperature(&device, 4000).await
+            } else {
+                state.device_set_color_rgb(&device, 0, 0, 255).await
+            }
+            .expect("the colour write succeeds");
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            state
+                .device_leave_video_mode(&device)
+                .await
+                .expect("leaving video mode succeeds");
+
+            let (instance, value) = if temperature {
+                ("colorTemperatureK", serde_json::json!(4000))
+            } else {
+                ("colorRgb", serde_json::json!(255))
+            };
+            assert_eq!(
+                platform_controls_after(&captured, before),
+                vec![
+                    (instance.to_string(), value.clone()),
+                    (instance.to_string(), value),
+                ],
+                "colour temperature write: {temperature}"
+            );
+        }
+    }
+
     /// After a bridge restart the latch is unknown and a colour write does
     /// not invent a state, so whatever the colour setter published said
     /// "unknown". Home Assistant has to be told OFF once the latch is set.

@@ -6,7 +6,7 @@ use crate::lan_api::{
 };
 use crate::platform_api::{DeviceCapability, DeviceType, GoveeApiClient, MusicModeSettings};
 use crate::service::coordinator::Coordinator;
-use crate::service::device::Device;
+use crate::service::device::{Device, PendingColor};
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
 use crate::temperature::{TemperatureScale, TemperatureValue};
@@ -392,6 +392,16 @@ impl State {
         }
     }
 
+    /// Note a colour or colour temperature the Platform API or AWS IoT
+    /// accepted, for the same reason as `record_power_command`: the stored
+    /// state keeps the old colour until the device reports. A colour write
+    /// also powers a light on, so it counts as a power-on too.
+    async fn record_color_command(&self, device: &Device, color: PendingColor) {
+        if let Some(stored) = self.devices_by_id.lock().await.get_mut(&device.id) {
+            stored.set_color_command(color);
+        }
+    }
+
     pub async fn device_light_power_on(
         self: &Arc<Self>,
         device: &Device,
@@ -544,6 +554,8 @@ impl State {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color temperature");
                     iot.set_color_temperature(&info.entry, kelvin).await?;
+                    self.record_color_command(device, PendingColor::Kelvin(kelvin))
+                        .await;
                     self.record_active_scene(device, None).await?;
                     return Ok(());
                 }
@@ -554,6 +566,8 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} color temperature");
                 client.set_color_temperature(info, kelvin).await?;
+                self.record_color_command(device, PendingColor::Kelvin(kelvin))
+                    .await;
                 self.record_active_scene(device, None).await?;
                 return Ok(());
             }
@@ -652,6 +666,11 @@ impl State {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color");
                     iot.set_color_rgb(&info.entry, r, g, b).await?;
+                    self.record_color_command(
+                        device,
+                        PendingColor::Rgb(crate::lan_api::DeviceColor { r, g, b }),
+                    )
+                    .await;
                     self.record_active_scene(device, None).await?;
                     return Ok(());
                 }
@@ -662,6 +681,11 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} color");
                 client.set_color_rgb(info, r, g, b).await?;
+                self.record_color_command(
+                    device,
+                    PendingColor::Rgb(crate::lan_api::DeviceColor { r, g, b }),
+                )
+                .await;
                 self.record_active_scene(device, None).await?;
                 return Ok(());
             }
@@ -1109,42 +1133,55 @@ impl State {
         let current = stored.as_ref().unwrap_or(device);
         let state = current.device_state();
         let was_powered_off = current.is_powered_off() == Some(true);
+        // What to write back: the colour the bridge last sent that the
+        // device has not reported yet, else the reported one, else 6500 K.
+        let restore = match (current.pending_color(), &state) {
+            (Some(pending), _) => pending,
+            (None, Some(state)) if state.kelvin != 0 => PendingColor::Kelvin(state.kelvin),
+            (None, Some(state)) => PendingColor::Rgb(state.color),
+            (None, None) => PendingColor::Kelvin(6500),
+        };
         // The generic colour and power setters try a LAN record first and
-        // give up when it does not answer, so a device that was switched on
-        // over IoT instead of its quiet LAN record is switched off over it.
+        // give up when it does not answer, so a device whose LAN record has
+        // gone quiet is switched off over IoT when that stood in for it on
+        // the way in, and over the Platform API otherwise.
         let stand_in = self.iot_in_place_of_lan(current).await;
+        let without_lan = if stand_in.is_none()
+            && current.lan_device.is_some()
+            && !current.answers_on_lan()
+            && current.http_device_info.is_some()
+            && self.get_platform_client().await.is_some()
+        {
+            let mut view = current.clone();
+            view.lan_device = None;
+            Some(view)
+        } else {
+            None
+        };
+        let target = without_lan.as_ref().unwrap_or(device);
 
         if let Some((iot, info)) = &stand_in {
             log::info!("Using IoT API to leave video mode on {device}");
-            match state {
-                Some(state) if state.kelvin != 0 => {
-                    iot.set_color_temperature(&info.entry, state.kelvin).await?;
+            match restore {
+                PendingColor::Kelvin(kelvin) => {
+                    iot.set_color_temperature(&info.entry, kelvin).await?;
                 }
-                Some(state) => {
-                    let color = state.color;
+                PendingColor::Rgb(color) => {
                     iot.set_color_rgb(&info.entry, color.r, color.g, color.b)
                         .await?;
-                }
-                None => {
-                    iot.set_color_temperature(&info.entry, 6500).await?;
                 }
             }
             self.device_mut(&device.sku, &device.id)
                 .await
                 .set_active_scene(None);
         } else {
-            match state {
-                Some(state) if state.kelvin != 0 => {
-                    self.device_set_color_temperature(device, state.kelvin)
-                        .await?;
+            match restore {
+                PendingColor::Kelvin(kelvin) => {
+                    self.device_set_color_temperature(target, kelvin).await?;
                 }
-                Some(state) => {
-                    let color = state.color;
-                    self.device_set_color_rgb(device, color.r, color.g, color.b)
+                PendingColor::Rgb(color) => {
+                    self.device_set_color_rgb(target, color.r, color.g, color.b)
                         .await?;
-                }
-                None => {
-                    self.device_set_color_temperature(device, 6500).await?;
                 }
             }
         }
@@ -1161,7 +1198,7 @@ impl State {
             }
             sent
         } else {
-            self.device_power_on(device, false).await
+            self.device_power_on(target, false).await
         };
         // The device guard is released: notifying while holding it deadlocks.
         let notified = self.notify_of_state_change(&device.id).await;
