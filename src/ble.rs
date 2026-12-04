@@ -552,8 +552,8 @@ fn rice_cooker_report_body(data: &[u8]) -> anyhow::Result<&[u8]> {
 /// the same bursts mirrored the same id. The same `aa 05 00` family
 /// carries the active mode/slot on the H7160 humidifier and the
 /// H7171/H717A kettles (homebridge-govee `kettle.js` function `0500`).
-/// Which physical cooking function each id maps to is not yet known,
-/// so no names are assigned anywhere.
+/// [`rice_cooker_program_name`] maps the ids to the appliance's program
+/// names.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NotifyRiceCookerActiveProgram {
     pub program: u8,
@@ -656,14 +656,79 @@ impl NotifyRiceCookerProgramParams {
     /// an offset. The plausibility window is the one homebridge-govee
     /// applies to kettle temperatures (32.00°F..=230.00°F).
     pub fn set_temperature_centi_fahrenheit(&self) -> Option<u16> {
-        let idx = match self.program {
-            1 => 4,
-            3 => 5,
-            4 => 6,
-            _ => return None,
-        };
+        let idx = self.temperature_index()?;
         let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
         (3200..=23000).contains(&value).then_some(value)
+    }
+
+    /// Byte offset of this program's set-temperature field. Established
+    /// by the 2026-09-01 capture and re-confirmed independently on
+    /// 2026-09-02, when the temperature was raised mid-run on the
+    /// appliance and only this field moved (13100 -> 14900, i.e.
+    /// 131 -> 149 degF). Unknown program ids return `None` rather than
+    /// guessing an offset. Every other field below is located relative
+    /// to this one, so they inherit the same per-program safety.
+    fn temperature_index(&self) -> Option<usize> {
+        match self.program {
+            1 => Some(4),
+            3 => Some(5),
+            4 => Some(6),
+            _ => None,
+        }
+    }
+
+    /// The program's configured duration in minutes, held immediately
+    /// after the temperature field.
+    ///
+    /// Confirmed 2026-09-02: all three known program layouts carried
+    /// 720 at this same relative offset, and the value halved to 360
+    /// the instant the keep-warm duration was changed from 12h to 6h
+    /// on the appliance -- which also fixes the unit as minutes.
+    pub fn duration_minutes(&self) -> Option<u16> {
+        let idx = self.temperature_index()? + 2;
+        let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
+        (1..=1440).contains(&value).then_some(value)
+    }
+
+    /// Minutes until a delayed program is scheduled to FINISH, or
+    /// `None` when no delayed start is set. Held three bytes before
+    /// the temperature field.
+    ///
+    /// Confirmed 2026-09-02 against two independent schedules set
+    /// minutes apart: rice read 173 for a 01:00 finish and steam read
+    /// 473 for a 06:00 finish, both from 22:07 local -- each landing
+    /// exactly on the requested wall-clock time.
+    ///
+    /// Note this is deliberately NOT sourced from the `AA 16 .. FF FF
+    /// FF FF` frame. That frame looks like a timer and was originally
+    /// guessed to be one, but it stayed pinned at its unset sentinel
+    /// through both schedules above, so it is something else.
+    pub fn scheduled_finish_in_minutes(&self) -> Option<u16> {
+        let idx = self.temperature_index()?.checked_sub(3)?;
+        let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
+        (1..=1440).contains(&value).then_some(value)
+    }
+}
+
+/// Human-readable name for an H7180 program id.
+///
+/// Every mapping here was confirmed on 2026-09-02 by starting each
+/// program on the appliance and noting which one it was, so these are
+/// observations rather than inferences. Unknown ids fall back to the
+/// numeric form rather than inventing a name.
+///
+/// Keep Warm is deliberately absent: it is not a program. It appears as
+/// program 0 with phase 8, which is why phase 8 also shows up in the
+/// tail of a finished Steam run.
+pub fn rice_cooker_program_name(program: u8) -> String {
+    match program {
+        0 => "Standby".to_string(),
+        1 => "Rice".to_string(),
+        2 => "Saute".to_string(),
+        3 => "Steam".to_string(),
+        4 => "Slow Cook".to_string(),
+        5 => "DIY".to_string(),
+        n => format!("Program {n}"),
     }
 }
 
@@ -1135,7 +1200,8 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
             }
         }
 
-        /// Unknown program layouts must not fabricate a temperature.
+        /// Unknown program layouts must not fabricate a temperature, duration
+        /// or schedule.
         #[test]
         fn unknown_program_yields_no_temperature() {
             let p = NotifyRiceCookerProgramParams {
@@ -1143,6 +1209,69 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
                 params: [0xFF; 16],
             };
             assert_eq!(p.set_temperature_centi_fahrenheit(), None);
+            assert_eq!(p.duration_minutes(), None);
+            assert_eq!(p.scheduled_finish_in_minutes(), None);
+        }
+
+        fn params_of(frame: &[u8; 20]) -> NotifyRiceCookerProgramParams {
+            match decode(frame) {
+                GoveeBlePacket::NotifyRiceCookerProgramParams(p) => p,
+                other => panic!("expected program params, got {other:?}"),
+            }
+        }
+
+        /// 720 minutes (12 h) sits right after the set temperature in every
+        /// captured program block, at each program's own offset, and none of
+        /// those runs had a delayed finish set.
+        #[test]
+        fn duration_follows_the_temperature_field() {
+            // The 07:09:46 program 1, 07:10:32 program 3 and 07:10:15
+            // program 4 blocks from the tests above.
+            let p1 = params_of(&[
+                0xAA, 0x05, 0x01, 0x00, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01, 0x00, 0x2D,
+                0x00, 0x00, 0x2D, 0x02, 0x00, 0x61,
+            ]);
+            let p3 = params_of(&[
+                0xAA, 0x05, 0x03, 0x00, 0x46, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x01, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x31,
+            ]);
+            let p4 = params_of(&[
+                0xAA, 0x05, 0x04, 0x03, 0x00, 0x78, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01,
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x1C,
+            ]);
+            for p in [p1, p3, p4] {
+                assert_eq!(p.duration_minutes(), Some(720));
+                assert_eq!(p.scheduled_finish_in_minutes(), None);
+            }
+        }
+
+        /// The delayed finish is the u16 three bytes before the set
+        /// temperature. Built from the program 3 layout rather than a
+        /// captured frame, so the offset and the 1..=1440 window are pinned.
+        #[test]
+        fn scheduled_finish_is_read_before_the_temperature_field() {
+            let mut p = params_of(&[
+                0xAA, 0x05, 0x03, 0x00, 0x46, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x01, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x31,
+            ]);
+            p.params[2] = 0x00;
+            p.params[3] = 0xAD;
+            assert_eq!(p.scheduled_finish_in_minutes(), Some(173));
+            assert_eq!(p.set_temperature_centi_fahrenheit(), Some(11300));
+
+            p.params[2] = 0x05;
+            p.params[3] = 0xA1;
+            assert_eq!(p.scheduled_finish_in_minutes(), None, "1441 is past a day");
+        }
+
+        #[test]
+        fn program_names() {
+            let names: Vec<String> = (0..=5u8).map(rice_cooker_program_name).collect();
+            assert_eq!(
+                names,
+                ["Standby", "Rice", "Saute", "Steam", "Slow Cook", "DIY"]
+            );
+            assert_eq!(rice_cooker_program_name(9), "Program 9");
         }
     }
 }

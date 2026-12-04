@@ -587,11 +587,10 @@ impl EntityInstance for SceneInfoSensor {
 
 /// The rice cooker's active program, decoded from the `AA 05 00` /
 /// `AA 19` report frames on the account IoT topic (see the rice
-/// cooker codecs in ble.rs for the capture evidence). Program ids are
-/// numeric on purpose: which physical cooking function each id maps
-/// to is not yet known, and naming them would be a guess. The raw
-/// parameter block rides along as attributes so protocol work can
-/// continue from live state.
+/// cooker codecs in ble.rs for the capture evidence). The state is the
+/// program's name; an id with no known name reads `Program <id>`. The
+/// duration and delayed finish ride along as attributes, together with the
+/// raw parameter block so protocol work can continue from live state.
 pub struct RiceCookerProgramSensor {
     sensor: SensorConfig,
     device_id: String,
@@ -645,8 +644,7 @@ impl EntityInstance for RiceCookerProgramSensor {
 
         let value = match device.rice_cooker_program {
             None => "".to_string(),
-            Some(0) => "Standby".to_string(),
-            Some(n) => format!("Program {n}"),
+            Some(n) => crate::ble::rice_cooker_program_name(n),
         };
 
         let params_hex = device.rice_cooker_params.as_ref().map(|p| {
@@ -665,6 +663,14 @@ impl EntityInstance for RiceCookerProgramSensor {
                 .rice_cooker_params
                 .as_ref()
                 .and_then(|p| p.set_temperature_centi_fahrenheit()),
+            "duration_minutes": device
+                .rice_cooker_params
+                .as_ref()
+                .and_then(|p| p.duration_minutes()),
+            "scheduled_finish_in_minutes": device
+                .rice_cooker_params
+                .as_ref()
+                .and_then(|p| p.scheduled_finish_in_minutes()),
         });
 
         self.sensor.notify_state(client, &value).await?;
