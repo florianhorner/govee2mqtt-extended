@@ -2083,4 +2083,292 @@ mod tests {
             );
         }
     }
+
+    /// The same TV backlight when it is controlled through the Platform API
+    /// only: Dream View plus the power, colour and scene controls.
+    fn tv_backlight_info() -> crate::platform_api::HttpDeviceInfo {
+        let on_off = serde_json::json!({
+            "dataType": "ENUM",
+            "options": [{"name": "on", "value": 1}, {"name": "off", "value": 0}]
+        });
+        serde_json::from_value(serde_json::json!({
+            "sku": "H605C",
+            "device": TV_BACKLIGHT_ID,
+            "deviceName": "TV Backlight",
+            "type": "devices.types.light",
+            "capabilities": [
+                {
+                    "type": "devices.capabilities.on_off",
+                    "instance": "powerSwitch",
+                    "parameters": on_off
+                },
+                {
+                    "type": "devices.capabilities.color_setting",
+                    "instance": "colorRgb",
+                    "parameters": {
+                        "dataType": "INTEGER",
+                        "range": {"min": 0, "max": 16777215, "precision": 1}
+                    }
+                },
+                {
+                    "type": "devices.capabilities.color_setting",
+                    "instance": "colorTemperatureK",
+                    "parameters": {
+                        "dataType": "INTEGER",
+                        "range": {"min": 2000, "max": 9000, "precision": 1}
+                    }
+                },
+                {
+                    "type": "devices.capabilities.dynamic_scene",
+                    "instance": "lightScene",
+                    "parameters": {
+                        "dataType": "ENUM",
+                        "options": [{"name": "Aurora", "value": 1}]
+                    }
+                },
+                {
+                    "type": "devices.capabilities.toggle",
+                    "instance": "dreamViewToggle"
+                }
+            ]
+        }))
+        .expect("the TV backlight metadata parses")
+    }
+
+    /// `powered_on` is what the Platform API last reported for the power
+    /// switch, with the colour red; `None` means no state report yet.
+    async fn tv_backlight_on_platform(base_url: &str, powered_on: Option<bool>) -> StateHandle {
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .set_platform_client(crate::platform_api::GoveeApiClient::new_for_test(
+                "test-key", base_url,
+            ))
+            .await;
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            device.set_http_device_info(tv_backlight_info());
+            if let Some(on) = powered_on {
+                device.set_http_device_state(
+                    serde_json::from_value(serde_json::json!({
+                        "sku": "H605C",
+                        "device": TV_BACKLIGHT_ID,
+                        "capabilities": [
+                            {
+                                "type": "devices.capabilities.on_off",
+                                "instance": "powerSwitch",
+                                "state": {"value": u32::from(on)}
+                            },
+                            {
+                                "type": "devices.capabilities.color_setting",
+                                "instance": "colorRgb",
+                                "state": {"value": 0xff0000}
+                            }
+                        ]
+                    }))
+                    .expect("the TV backlight state parses"),
+                );
+            }
+        }
+        state
+    }
+
+    /// (instance, value) of every Platform API control request the capture
+    /// server saw after the first `skip` of them.
+    fn platform_controls_after(
+        captured: &std::sync::Mutex<Vec<serde_json::Value>>,
+        skip: usize,
+    ) -> Vec<(String, serde_json::Value)> {
+        captured.lock().unwrap_or_else(|e| e.into_inner())[skip..]
+            .iter()
+            .map(|body| {
+                (
+                    body["payload"]["capability"]["instance"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    body["payload"]["capability"]["value"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A colour write powers a light on, so leaving video mode on a light
+    /// that was off must switch it off again; one that was on stays on.
+    #[tokio::test]
+    async fn leaving_video_mode_switches_a_light_that_was_off_back_off() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, captured) = capture_server();
+
+        for (powered_on, expected) in [
+            (
+                false,
+                vec![
+                    ("colorRgb".to_string(), serde_json::json!(0xff0000)),
+                    ("powerSwitch".to_string(), serde_json::json!(0)),
+                ],
+            ),
+            (
+                true,
+                vec![("colorRgb".to_string(), serde_json::json!(0xff0000))],
+            ),
+        ] {
+            let state = tv_backlight_on_platform(&base_url, Some(powered_on)).await;
+            state
+                .device_mut("H605C", TV_BACKLIGHT_ID)
+                .await
+                .set_video_mode(true);
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+            state
+                .device_leave_video_mode(&device)
+                .await
+                .expect("leaving video mode succeeds");
+
+            assert_eq!(
+                platform_controls_after(&captured, before),
+                expected,
+                "light powered on: {powered_on}"
+            );
+            assert_eq!(
+                state
+                    .device_by_id(TV_BACKLIGHT_ID)
+                    .await
+                    .and_then(|d| d.video_mode()),
+                Some(false)
+            );
+        }
+    }
+
+    /// After a bridge restart the latch is unknown and a colour write does
+    /// not invent a state, so whatever the colour setter published said
+    /// "unknown". Home Assistant has to be told OFF once the latch is set.
+    #[tokio::test]
+    async fn leaving_video_mode_publishes_the_latch_when_it_was_unknown() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, _) = capture_server();
+        let (port, captured) = spawn_capturing_broker();
+        let state = tv_backlight_on_platform(&base_url, None).await;
+        state.set_hass_client(client_connected_to(port).await).await;
+        let device = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .expect("device is in the state map");
+        assert_eq!(device.video_mode(), None);
+        let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+        state
+            .device_leave_video_mode(&device)
+            .await
+            .expect("leaving video mode succeeds");
+
+        assert_eq!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .and_then(|d| d.video_mode()),
+            Some(false)
+        );
+        assert_eq!(
+            payloads_on(&captured, &topic, Duration::from_secs(3)).await,
+            ["OFF"],
+            "the Dream View Toggle state topic must carry the latch"
+        );
+    }
+
+    /// A LAN music palette ends video mode. The coordinator does not poll a
+    /// LAN device after a control, so the switch has to be told right away;
+    /// a palette written while the latch was not on publishes nothing extra.
+    #[tokio::test]
+    async fn a_music_palette_write_publishes_the_exit_from_video_mode() {
+        for (latch, expected) in [(Some(true), vec!["OFF"]), (None, vec![])] {
+            let (port, captured) = spawn_capturing_broker();
+            let state = tv_backlight_state(true).await;
+            state.set_hass_client(client_connected_to(port).await).await;
+            if let Some(on) = latch {
+                state
+                    .device_mut("H605C", TV_BACKLIGHT_ID)
+                    .await
+                    .set_video_mode(on);
+            }
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+            state
+                .device_set_music_palette(
+                    &device,
+                    &crate::ble::SetMusicPalette {
+                        profile: 0x72,
+                        colors: vec![[0xff, 0x00, 0x00]],
+                        sensitivity: 50,
+                    },
+                )
+                .await
+                .expect("the LAN write and the state publish succeed");
+
+            let wait = if expected.is_empty() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(3)
+            };
+            assert_eq!(
+                payloads_on(&captured, &topic, wait).await,
+                expected,
+                "latch {latch:?}"
+            );
+        }
+    }
+
+    /// Same for a scene: it ends video mode, and nothing polls the device
+    /// afterwards when it is LAN-pollable, so the switch is told directly.
+    #[tokio::test]
+    async fn a_scene_write_publishes_the_exit_from_video_mode() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, _) = capture_server();
+
+        for (latch, expected) in [(Some(true), vec!["OFF"]), (None, vec![])] {
+            let (port, captured) = spawn_capturing_broker();
+            let state = tv_backlight_on_platform(&base_url, None).await;
+            state.set_hass_client(client_connected_to(port).await).await;
+            if let Some(on) = latch {
+                state
+                    .device_mut("H605C", TV_BACKLIGHT_ID)
+                    .await
+                    .set_video_mode(on);
+            }
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+            state
+                .device_set_scene(&device, "Aurora")
+                .await
+                .expect("the scene write and the state publish succeed");
+
+            let wait = if expected.is_empty() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(3)
+            };
+            assert_eq!(
+                payloads_on(&captured, &topic, wait).await,
+                expected,
+                "latch {latch:?}"
+            );
+        }
+    }
 }

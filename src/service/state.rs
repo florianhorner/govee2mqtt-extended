@@ -880,6 +880,31 @@ impl State {
         anyhow::bail!("Unable to set temperature for {device}");
     }
 
+    /// Record the scene a successful command left active (`None` for none)
+    /// on the canonical device. A scene or music write also takes a device
+    /// out of video mode (see `Device::set_active_scene`), which Govee never
+    /// reports, and neither the Platform nor the LAN path of these commands
+    /// is polled afterwards for a LAN-pollable device. So when the write
+    /// moved the video-mode latch, Home Assistant is told right away, or the
+    /// Dream View Toggle would keep showing ON until the next periodic query.
+    async fn record_active_scene(
+        self: &Arc<Self>,
+        device: &Device,
+        scene: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let left_video_mode = {
+            let mut canonical = self.device_mut(&device.sku, &device.id).await;
+            let was_in_video_mode = canonical.video_mode() == Some(true);
+            canonical.set_active_scene(scene);
+            was_in_video_mode
+        };
+        if left_video_mode {
+            // The device guard is released: notifying while holding it deadlocks.
+            self.notify_of_state_change(&device.id).await?;
+        }
+        Ok(())
+    }
+
     pub async fn device_set_scene(
         self: &Arc<Self>,
         device: &Device,
@@ -928,9 +953,7 @@ impl State {
                     client
                         .set_scene_by_name_with_music_settings(info, scene, settings)
                         .await?;
-                    self.device_mut(&device.sku, &device.id)
-                        .await
-                        .set_active_scene(Some(scene));
+                    self.record_active_scene(device, Some(scene)).await?;
                     return Ok(());
                 }
             }
@@ -940,9 +963,7 @@ impl State {
             log::info!("Using LAN API to set {device} to scene {scene}");
             lan_dev.set_scene_by_name(scene).await?;
 
-            self.device_mut(&device.sku, &device.id)
-                .await
-                .set_active_scene(Some(scene));
+            self.record_active_scene(device, Some(scene)).await?;
             return Ok(());
         }
 
@@ -969,9 +990,7 @@ impl State {
             lan_dev.send_real(encoded).await?;
             // The device no longer shows whatever scene the bridge last
             // applied; music mode replaces it.
-            self.device_mut(&device.sku, &device.id)
-                .await
-                .set_active_scene(None);
+            self.record_active_scene(device, None).await?;
             return Ok(());
         }
 
@@ -1033,8 +1052,17 @@ impl State {
     /// temperature) back: the protocol has no video-off opcode, a device
     /// drops the mode as soon as it is given another one. With no known
     /// state the light goes to 6500 K white.
+    ///
+    /// A colour write also powers a light on, so a light that was off when
+    /// the switch was turned off is switched off again afterwards. Home
+    /// Assistant is told the latch is off once everything is done: the
+    /// colour setters publish while the latch can still be unknown (after a
+    /// bridge restart it is, and the write does not invent a state).
     pub async fn device_leave_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
-        match device.device_state() {
+        let state = device.device_state();
+        let was_powered_off = matches!(&state, Some(state) if !state.on);
+
+        match state {
             Some(state) if state.kelvin != 0 => {
                 self.device_set_color_temperature(device, state.kelvin)
                     .await?;
@@ -1051,7 +1079,15 @@ impl State {
         self.device_mut(&device.sku, &device.id)
             .await
             .set_video_mode(false);
-        Ok(())
+
+        let restored_power = if was_powered_off {
+            self.device_light_power_on(device, false).await
+        } else {
+            Ok(())
+        };
+        // The device guard is released: notifying while holding it deadlocks.
+        let notified = self.notify_of_state_change(&device.id).await;
+        restored_power.and(notified)
     }
 
     // Take care not to call this while you hold a mutable device
