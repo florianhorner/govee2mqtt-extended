@@ -1,0 +1,33 @@
+== undoc dump-devices - local checks 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 107e8b9 (tree 84923ab4f10a).
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 364 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.52s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 365 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.50s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test undoc_api::test::device_list_redaction_does_not_mangle_scalar_strings ... ok
+test undoc_api::test::device_list_redaction_reaches_embedded_json_and_keeps_unknown_fields ... ok
