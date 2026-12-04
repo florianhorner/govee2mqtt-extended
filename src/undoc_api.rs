@@ -1611,17 +1611,35 @@ fn embedded_json_with_policy<'de, T: DeserializeOwned, D: serde::de::Deserialize
 }
 
 /// Keys in the account device list whose values grant control of, or
-/// identify, the account's AWS IoT channel. Kept in sync with the fields
-/// wrapped in `Redacted<..>` on the typed structs above.
-const REDACTED_DEVICE_LIST_KEYS: &[&str] = &["topic", "secretCode", "token", "accountTopic"];
+/// identify, the account's AWS IoT channel, or identify the owner's Wi-Fi
+/// network and the device hardware: the IoT topic, secret code and tokens
+/// (kept in sync with the fields wrapped in `Redacted<..>` on the typed
+/// structs above), the Wi-Fi network name, and the Wi-Fi and BLE MAC
+/// addresses.
+const REDACTED_DEVICE_LIST_KEYS: &[&str] = &[
+    "topic",
+    "secretCode",
+    "token",
+    "accountTopic",
+    "wifiName",
+    "wifiMac",
+    "address",
+    "bleAddress",
+];
 
-/// Redacts the IoT topic, secret code and tokens in a raw device list JSON
-/// document, in place, so that `get_device_list_raw` output does not carry
-/// the credentials of the account's IoT channel. Device ids, device names,
-/// the Wi-Fi name and MAC addresses are left in. Embedded-JSON string fields
-/// (eg: `deviceExt.deviceSettings`) are expanded to objects so the redaction
-/// reaches inside them; strings that do not themselves encode a JSON object
-/// or array are left untouched.
+/// Printed in place of an embedded-JSON string that does not parse.
+const WITHHELD_EMBEDDED_JSON: &str = "<redacted: malformed embedded JSON>";
+
+/// Redacts the IoT topic, secret code, tokens, Wi-Fi network name and MAC
+/// addresses in a raw device list JSON document, in place, so that
+/// `get_device_list_raw` output does not carry the credentials of the
+/// account's IoT channel or the identity of the owner's network. Device
+/// ids, device names and SKUs are left in. Embedded-JSON string fields (eg:
+/// `deviceExt.deviceSettings`) are expanded to objects so the redaction
+/// reaches inside them, wherever they sit, including inside arrays. A
+/// string that starts like a JSON object or array but does not parse cannot
+/// be searched for those keys, so it is withheld whole rather than printed
+/// as it is. Other strings are left untouched.
 pub fn redact_device_list_json(value: &mut JsonValue) {
     match value {
         JsonValue::Object(map) => {
@@ -1630,15 +1648,6 @@ pub fn redact_device_list_json(value: &mut JsonValue) {
                     *child = JsonValue::String("<redacted>".to_string());
                     continue;
                 }
-                if let JsonValue::String(s) = child {
-                    if let Ok(mut embedded) = serde_json::from_str::<JsonValue>(s) {
-                        if embedded.is_object() || embedded.is_array() {
-                            redact_device_list_json(&mut embedded);
-                            *child = embedded;
-                            continue;
-                        }
-                    }
-                }
                 redact_device_list_json(child);
             }
         }
@@ -1646,6 +1655,19 @@ pub fn redact_device_list_json(value: &mut JsonValue) {
             for item in items {
                 redact_device_list_json(item);
             }
+        }
+        JsonValue::String(s) => {
+            let looks_embedded = matches!(s.trim_start().chars().next(), Some('{' | '['));
+            if !looks_embedded {
+                return;
+            }
+            *value = match serde_json::from_str::<JsonValue>(s) {
+                Ok(mut embedded) => {
+                    redact_device_list_json(&mut embedded);
+                    embedded
+                }
+                Err(_) => JsonValue::String(WITHHELD_EMBEDDED_JSON.to_string()),
+            };
         }
         _ => {}
     }
@@ -2895,5 +2917,94 @@ mod test {
         assert_eq!(value["versionHard"], "1.02.00");
         assert_eq!(value["spec"], "152");
         assert_eq!(value["message"], "null");
+    }
+
+    /// A string that looks like embedded JSON but does not parse (eg: a
+    /// truncated `deviceSettings`) cannot be searched for the topic and
+    /// secret code, so it is withheld whole instead of printed as it is.
+    #[test]
+    fn device_list_redaction_withholds_embedded_json_that_does_not_parse() {
+        let mut value = json!({
+            "devices": [{
+                "sku": "H7180",
+                "deviceExt": {
+                    "deviceSettings":
+                        "{\"topic\":\"GD/abc123\",\"secretCode\":\"sekrit\",\"cookMode\":3",
+                    "lastDeviceData": "[{\"topic\":\"GD/abc123\"",
+                    "extResources": "{\"skuUrl\":\"https://example.invalid/a.png\"}"
+                },
+                "versionHard": "1.02.00"
+            }]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        assert!(!dumped.contains("GD/abc123"), "topic leaked: {dumped}");
+        assert!(!dumped.contains("sekrit"), "secret code leaked: {dumped}");
+        let ext = &value["devices"][0]["deviceExt"];
+        assert_eq!(ext["deviceSettings"], "<redacted: malformed embedded JSON>");
+        assert_eq!(ext["lastDeviceData"], "<redacted: malformed embedded JSON>");
+        // Embedded JSON that does parse is still expanded and kept.
+        assert_eq!(
+            ext["extResources"]["skuUrl"],
+            "https://example.invalid/a.png"
+        );
+        assert_eq!(value["devices"][0]["versionHard"], "1.02.00");
+    }
+
+    /// Embedded JSON is not only found under an object key: a string inside
+    /// an array is expanded and redacted the same way.
+    #[test]
+    fn device_list_redaction_reaches_embedded_json_inside_arrays() {
+        let mut value = json!({
+            "rules": [
+                "{\"topic\":\"GD/abc123\",\"keep\":1}",
+                "{\"topic\":\"GD/abc123\""
+            ]
+        });
+
+        redact_device_list_json(&mut value);
+
+        assert_eq!(value["rules"][0]["topic"], "<redacted>");
+        assert_eq!(value["rules"][0]["keep"], 1);
+        assert_eq!(value["rules"][1], "<redacted: malformed embedded JSON>");
+    }
+
+    /// The Wi-Fi network name and the device and Wi-Fi MAC addresses
+    /// identify the owner's network and hardware, so they are redacted
+    /// like the IoT topic and secret code. Device ids, SKUs and the fields
+    /// the raw dump exists to capture stay in.
+    #[test]
+    fn device_list_redaction_covers_wifi_name_and_mac_addresses() {
+        let mut value = json!({
+            "devices": [{
+                "sku": "H7180",
+                "device": "47:13:CF:00:00:00:00:25",
+                "deviceExt": {
+                    "deviceSettings":
+                        "{\"wifiName\":\"HomeNet\",\"address\":\"CF:00:00:00:00:25\",\
+                         \"wifiMac\":\"AA:BB:CC:DD:EE:FF\",\"cookMode\":3,\
+                         \"wifiSoftVersion\":\"2.05.08\"}"
+                }
+            }]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        assert!(!dumped.contains("HomeNet"), "Wi-Fi name leaked: {dumped}");
+        assert!(
+            !dumped.contains("AA:BB:CC:DD:EE:FF"),
+            "Wi-Fi MAC leaked: {dumped}"
+        );
+        let settings = &value["devices"][0]["deviceExt"]["deviceSettings"];
+        assert_eq!(settings["wifiName"], "<redacted>");
+        assert_eq!(settings["address"], "<redacted>");
+        assert_eq!(settings["wifiMac"], "<redacted>");
+        assert_eq!(settings["cookMode"], 3);
+        assert_eq!(settings["wifiSoftVersion"], "2.05.08");
+        assert_eq!(value["devices"][0]["sku"], "H7180");
+        assert_eq!(value["devices"][0]["device"], "47:13:CF:00:00:00:00:25");
     }
 }
