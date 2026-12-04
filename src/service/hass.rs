@@ -782,11 +782,9 @@ async fn mqtt_light_segment_command(
             client
                 .set_segment_rgb(info, segment, color.r, color.g, color.b)
                 .await?;
-            // A solid per-segment color ends any scene the bridge had applied.
-            state
-                .device_mut(&device.sku, &device.id)
-                .await
-                .set_active_scene(None);
+            // A solid per-segment color ends any scene the bridge had applied,
+            // and video mode; Home Assistant is told when that moved the latch.
+            state.record_active_scene(&device, None).await?;
         }
     } else {
         anyhow::bail!("set segments for {device}: Platform API is not available");
@@ -2359,6 +2357,96 @@ mod tests {
                 .await
                 .expect("the scene write and the state publish succeed");
 
+            let wait = if expected.is_empty() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(3)
+            };
+            assert_eq!(
+                payloads_on(&captured, &topic, wait).await,
+                expected,
+                "latch {latch:?}"
+            );
+        }
+    }
+
+    /// A solid colour on one segment also ends video mode. It is written
+    /// over the Platform API, but a LAN-pollable device is not polled
+    /// afterwards, so the switch is told directly.
+    #[tokio::test]
+    async fn a_segment_colour_write_publishes_the_exit_from_video_mode() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, controls) = capture_server();
+        let segments: crate::platform_api::DeviceCapability =
+            serde_json::from_value(serde_json::json!({
+                "type": "devices.capabilities.segment_color_setting",
+                "instance": "segmentedColorRgb",
+                "parameters": {
+                    "dataType": "STRUCT",
+                    "fields": [
+                        {
+                            "fieldName": "segment",
+                            "dataType": "Array",
+                            "options": [{"value": 0}, {"value": 1}],
+                            "required": true
+                        },
+                        {
+                            "fieldName": "rgb",
+                            "dataType": "INTEGER",
+                            "range": {"min": 0, "max": 16777215, "precision": 1},
+                            "required": true
+                        }
+                    ]
+                }
+            }))
+            .expect("the segment capability parses");
+
+        for (latch, expected) in [(Some(true), vec!["OFF"]), (None, vec![])] {
+            let (port, captured) = spawn_capturing_broker();
+            let state = tv_backlight_state(true).await;
+            state
+                .set_platform_client(crate::platform_api::GoveeApiClient::new_for_test(
+                    "test-key", &base_url,
+                ))
+                .await;
+            {
+                let mut canonical = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+                let mut info = tv_backlight_info();
+                info.capabilities.push(segments.clone());
+                canonical.set_http_device_info(info);
+                if let Some(on) = latch {
+                    canonical.set_video_mode(on);
+                }
+            }
+            state.set_hass_client(client_connected_to(port).await).await;
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+            let before = controls.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+            mqtt_light_segment_command(
+                Payload(r#"{"state":"ON","color":{"r":255,"g":0,"b":0}}"#.to_string()),
+                Params(IdAndSeg {
+                    id: TV_BACKLIGHT_ID.to_string(),
+                    segment: "1".to_string(),
+                }),
+                State(state.clone()),
+            )
+            .await
+            .expect("the segment write and the state publish succeed");
+
+            assert_eq!(
+                platform_controls_after(&controls, before),
+                [(
+                    "segmentedColorRgb".to_string(),
+                    serde_json::json!({"segment": [1], "rgb": 0xff0000})
+                )],
+                "latch {latch:?}"
+            );
             let wait = if expected.is_empty() {
                 Duration::from_millis(500)
             } else {

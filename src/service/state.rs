@@ -881,13 +881,13 @@ impl State {
     }
 
     /// Record the scene a successful command left active (`None` for none)
-    /// on the canonical device. A scene or music write also takes a device
-    /// out of video mode (see `Device::set_active_scene`), which Govee never
-    /// reports, and neither the Platform nor the LAN path of these commands
-    /// is polled afterwards for a LAN-pollable device. So when the write
-    /// moved the video-mode latch, Home Assistant is told right away, or the
-    /// Dream View Toggle would keep showing ON until the next periodic query.
-    async fn record_active_scene(
+    /// on the canonical device. A scene, music or segment colour write also
+    /// takes a device out of video mode (see `Device::set_active_scene`),
+    /// which Govee never reports, and none of these commands is polled
+    /// afterwards for a LAN-pollable device. So when the write moved the
+    /// video-mode latch, Home Assistant is told right away, or the Dream
+    /// View Toggle would keep showing ON until the next periodic query.
+    pub(crate) async fn record_active_scene(
         self: &Arc<Self>,
         device: &Device,
         scene: Option<&str>,
