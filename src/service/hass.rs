@@ -2243,6 +2243,79 @@ mod tests {
         }
     }
 
+    /// The `Device` a control command holds is a clone taken before it
+    /// acquires the per-device permit, so a light switched off while the
+    /// command queued still reads on in it. Leaving video mode must read the
+    /// power state again, or the colour write wakes the light and nothing
+    /// switches it off.
+    #[tokio::test]
+    async fn leaving_video_mode_reads_the_power_state_after_the_control_queue() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, captured) = capture_server();
+        let state = tv_backlight_on_platform(&base_url, Some(true)).await;
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_video_mode(true);
+        let snapshot = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .expect("device is in the state map");
+
+        // The light is switched off AFTER the caller took its snapshot.
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_http_device_state(
+                serde_json::from_value(serde_json::json!({
+                    "sku": "H605C",
+                    "device": TV_BACKLIGHT_ID,
+                    "capabilities": [
+                        {
+                            "type": "devices.capabilities.on_off",
+                            "instance": "powerSwitch",
+                            "state": {"value": 0}
+                        },
+                        {
+                            "type": "devices.capabilities.color_setting",
+                            "instance": "colorRgb",
+                            "state": {"value": 0xff0000}
+                        }
+                    ]
+                }))
+                .expect("the TV backlight state parses"),
+            );
+        assert!(
+            snapshot.device_state().is_some_and(|s| s.on),
+            "the snapshot must still read on"
+        );
+        assert!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .and_then(|d| d.device_state())
+                .is_some_and(|s| !s.on),
+            "the stored state must read off"
+        );
+        let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        state
+            .device_leave_video_mode(&snapshot)
+            .await
+            .expect("leaving video mode succeeds");
+
+        assert_eq!(
+            platform_controls_after(&captured, before),
+            vec![
+                ("colorRgb".to_string(), serde_json::json!(0xff0000)),
+                ("powerSwitch".to_string(), serde_json::json!(0)),
+            ],
+            "a light switched off while the command queued must be switched off again"
+        );
+    }
+
     /// After a bridge restart the latch is unknown and a colour write does
     /// not invent a state, so whatever the colour setter published said
     /// "unknown". Home Assistant has to be told OFF once the latch is set.

@@ -1058,8 +1058,13 @@ impl State {
     /// Assistant is told the latch is off once everything is done: the
     /// colour setters publish while the latch can still be unknown (after a
     /// bridge restart it is, and the write does not invent a state).
+    ///
+    /// The power state is read from the stored device, not from `device`:
+    /// callers hold a clone taken before they acquire the per-device permit,
+    /// so a light switched off while the command queued still reads on there.
     pub async fn device_leave_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
-        let state = device.device_state();
+        let stored = self.device_by_id(&device.id).await;
+        let state = stored.as_ref().unwrap_or(device).device_state();
         let was_powered_off = matches!(&state, Some(state) if !state.on);
 
         match state {
