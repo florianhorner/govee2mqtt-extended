@@ -206,3 +206,51 @@ test service::hass::tests::leaving_video_mode_reads_the_power_state_after_the_co
 test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 371 filtered out
 (a light switched off after the caller took its clone got the colour write only:
  the powerSwitch off that should follow was never sent)
+
+== re-run after the fifth round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 755362b.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 377 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.30s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 378 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.42s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::hass::tests::leaving_video_mode_switches_off_a_light_with_no_declared_type ... ok
+test service::hass::tests::leaving_video_mode_honours_a_power_off_the_device_has_not_reported ... ok
+test service::hass::tests::video_mode_uses_iot_when_the_lan_record_is_stale ... ok
+
+== the new tests against the tree without the fix ==
+The tree of commit 755362b with the changes to src/service/state.rs, src/service/device.rs
+and docs/FAQ.md reverted; the tests and the test-only constructor in src/service/iot.rs kept.
+$ cargo test --all -- leaving_video_mode video_mode_uses_iot
+test service::hass::tests::leaving_video_mode_honours_a_power_off_the_device_has_not_reported ... FAILED
+test service::hass::tests::leaving_video_mode_switches_off_a_light_with_no_declared_type ... FAILED
+test service::hass::tests::video_mode_uses_iot_when_the_lan_record_is_stale ... FAILED
+test result: FAILED. 3 passed; 3 failed; 0 ignored; 0 measured; 371 filtered out
+(the first: after a power-off the device had not reported yet, the colour write was
+ not followed by a power-off; the second: a light with no declared type got the colour
+ write and no power-off; the third: a device that last answered on the LAN 30 minutes
+ ago was sent nothing over IoT)
