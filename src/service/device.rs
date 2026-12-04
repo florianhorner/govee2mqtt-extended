@@ -71,6 +71,13 @@ pub struct Device {
     /// into music mode and power it on — an unacceptable side effect of moving
     /// a slider. So the value is held here and applied on the next style change.
     music_sensitivity: Option<u8>,
+
+    /// Whether the bridge last put this device into video (camera sync)
+    /// mode. Govee reports nothing for it: the Platform API's
+    /// `dreamViewToggle` state is empty and the IoT status keeps the last
+    /// colour and `mode` (H605C), so this latch is the only
+    /// record. `None` until the bridge has sent either direction.
+    video_mode: Option<bool>,
 }
 
 impl std::fmt::Display for Device {
@@ -448,6 +455,22 @@ impl Device {
     /// and by `clear_scene_if_light_powered_off` when the device reports the light off.
     pub fn set_active_scene(&mut self, scene: Option<&str>) {
         self.active_scene = scene.map(|s| s.to_string());
+        // Every path that reaches here wrote a colour, temperature or
+        // scene, and any of those leaves video mode (there is no off
+        // opcode). The video-mode path itself re-latches after this call.
+        if self.video_mode == Some(true) {
+            self.video_mode = Some(false);
+        }
+    }
+
+    /// Record that the bridge put the device into, or out of, video mode.
+    pub fn set_video_mode(&mut self, on: bool) {
+        self.video_mode = Some(on);
+    }
+
+    /// The bridge's own record of video mode; `None` until it has sent one.
+    pub fn video_mode(&self) -> Option<bool> {
+        self.video_mode
     }
 
     /// Sensitivity to apply on the next `Music:` effect selection. The fallback
@@ -712,6 +735,30 @@ mod test {
         assert_eq!(device.active_scene_name(), Some("Aurora"));
         device.set_active_scene(None);
         assert_eq!(device.active_scene_name(), None);
+    }
+
+    /// Govee reports nothing for the video mode, so the bridge's own latch is
+    /// the state: unknown until used, and any colour or scene write leaves it.
+    #[test]
+    fn video_mode_latch_is_cleared_by_a_colour_or_scene_write() {
+        let mut device = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2A");
+        assert_eq!(device.video_mode(), None);
+
+        device.set_video_mode(true);
+        assert_eq!(device.video_mode(), Some(true));
+
+        device.set_active_scene(Some("Aurora"));
+        assert_eq!(device.video_mode(), Some(false));
+
+        // Leaving video mode explicitly records "off", and a scene write while
+        // the mode is already off or unknown does not invent a state.
+        device.set_video_mode(false);
+        device.set_active_scene(None);
+        assert_eq!(device.video_mode(), Some(false));
+
+        let mut fresh = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2B");
+        fresh.set_active_scene(None);
+        assert_eq!(fresh.video_mode(), None);
     }
 
     /// Regression guard for the self-clear-on-animation bug: a status poll reporting a
