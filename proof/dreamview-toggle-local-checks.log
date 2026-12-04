@@ -74,3 +74,53 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 366 filtered out
 (lan_video_mode_write_publishes_the_latched_switch_state: nothing published on the
 Dream View Toggle state topic, expected ON; dream_view_toggle_publishes_its_latch_and_resets_when_unknown:
 nothing published with the latch unknown, expected None)
+
+== re-run after the second round of review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 4bb3117.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 372 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.20s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 373 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.30s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test service::hass::tests::leaving_video_mode_switches_a_light_that_was_off_back_off ... ok
+test service::hass::tests::leaving_video_mode_publishes_the_latch_when_it_was_unknown ... ok
+test service::hass::tests::a_music_palette_write_publishes_the_exit_from_video_mode ... ok
+test service::hass::tests::a_scene_write_publishes_the_exit_from_video_mode ... ok
+
+== the new tests against the tree without the fix ==
+The tree of commit 4bb3117 with src/service/state.rs of its parent and the tests kept.
+$ cargo test --all -- leaving_video_mode
+test service::hass::tests::leaving_video_mode_publishes_the_latch_when_it_was_unknown ... FAILED
+test service::hass::tests::leaving_video_mode_switches_a_light_that_was_off_back_off ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 370 filtered out
+(the first: the Dream View Toggle state topic carried nothing, expected OFF;
+ the second: a light reported off was left on, only the colour write was sent)
+$ cargo test --all -- a_music_palette_write a_scene_write
+test service::hass::tests::a_scene_write_publishes_the_exit_from_video_mode ... FAILED
+test service::hass::tests::a_music_palette_write_publishes_the_exit_from_video_mode ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 370 filtered out
+(both: the Dream View Toggle state topic carried nothing, expected OFF)
