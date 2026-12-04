@@ -625,10 +625,10 @@ fn rice_cooker_program_report(device: &ServiceDevice) -> RiceCookerProgramReport
                     .rice_cooker_params
                     .as_ref()
                     .and_then(|p| p.set_temperature_centi_fahrenheit()),
-                "duration_minutes": device
+                "keep_warm_duration_minutes": device
                     .rice_cooker_params
                     .as_ref()
-                    .and_then(|p| p.duration_minutes()),
+                    .and_then(|p| p.keep_warm_duration_minutes()),
                 "scheduled_finish_in_minutes": device
                     .rice_cooker_params
                     .as_ref()
@@ -643,8 +643,9 @@ fn rice_cooker_program_report(device: &ServiceDevice) -> RiceCookerProgramReport
 /// `AA 19` report frames on the account IoT topic (see the rice
 /// cooker codecs in ble.rs for the capture evidence). The state is the
 /// program's name; an id with no known name reads `Program <id>`. The
-/// duration and delayed finish ride along as attributes, together with the
-/// raw parameter block so protocol work can continue from live state.
+/// keep-warm duration and delayed finish ride along as attributes, together
+/// with the raw parameter block so protocol work can continue from live
+/// state.
 pub struct RiceCookerProgramSensor {
     sensor: SensorConfig,
     device_id: String,
@@ -1216,5 +1217,20 @@ mod test {
                 "raw {raw:02X?}"
             );
         }
+    }
+
+    /// The `0x02D0` field read 720 in every program and halved to 360 when the
+    /// keep-warm window was changed from 12 h to 6 h, so it is the keep-warm
+    /// duration. Published as `duration_minutes` it would read as the cook
+    /// time to a dashboard or an automation.
+    #[test]
+    fn the_duration_attribute_is_named_for_keep_warm() {
+        let mut device = cooker();
+        device.set_rice_cooker_params(program_3_params());
+        let attributes = rice_cooker_program_report(&device)
+            .attributes
+            .expect("attributes from the params block");
+        assert_eq!(attributes["keep_warm_duration_minutes"], 720);
+        assert!(attributes.get("duration_minutes").is_none(), "{attributes}");
     }
 }

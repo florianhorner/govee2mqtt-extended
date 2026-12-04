@@ -623,8 +623,9 @@ impl NotifyRiceCookerProgramPhase {
 /// `aa 10 01 1C 84` = 73.00°F corroborates. The captured cooker values
 /// were 13100/14900/11300 centi-°F = 131/149/113°F = exactly 55/65/45°C,
 /// moving only when a temperature was changed in the Govee app, so this
-/// is read as a set-point, not a probe reading. `0x02D0` (720, presumed
-/// minutes = 12h) never varied and is not decoded.
+/// is read as a set-point, not a probe reading. `0x02D0` (720 minutes =
+/// 12h) is the keep-warm duration: it read 720 in every program and
+/// halved to 360 when the keep-warm window was changed to 6h.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotifyRiceCookerProgramParams {
     pub program: u8,
@@ -677,14 +678,16 @@ impl NotifyRiceCookerProgramParams {
         }
     }
 
-    /// The program's configured duration in minutes, held immediately
-    /// after the temperature field.
+    /// The keep-warm duration in minutes, held immediately after the
+    /// temperature field. It is how long the cooker keeps the food warm
+    /// once the program is done, not how long the program cooks.
     ///
     /// Confirmed 2026-09-02: all three known program layouts carried
-    /// 720 at this same relative offset, and the value halved to 360
-    /// the instant the keep-warm duration was changed from 12h to 6h
-    /// on the appliance -- which also fixes the unit as minutes.
-    pub fn duration_minutes(&self) -> Option<u16> {
+    /// 720 at this same relative offset whatever the program, and the
+    /// value halved to 360 the instant the keep-warm duration was
+    /// changed from 12h to 6h on the appliance -- which also fixes the
+    /// unit as minutes.
+    pub fn keep_warm_duration_minutes(&self) -> Option<u16> {
         let idx = self.temperature_index()? + 2;
         let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
         (1..=1440).contains(&value).then_some(value)
@@ -1200,8 +1203,8 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
             }
         }
 
-        /// Unknown program layouts must not fabricate a temperature, duration
-        /// or schedule.
+        /// Unknown program layouts must not fabricate a temperature, keep-warm
+        /// duration or schedule.
         #[test]
         fn unknown_program_yields_no_temperature() {
             let p = NotifyRiceCookerProgramParams {
@@ -1209,7 +1212,7 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
                 params: [0xFF; 16],
             };
             assert_eq!(p.set_temperature_centi_fahrenheit(), None);
-            assert_eq!(p.duration_minutes(), None);
+            assert_eq!(p.keep_warm_duration_minutes(), None);
             assert_eq!(p.scheduled_finish_in_minutes(), None);
         }
 
@@ -1224,7 +1227,7 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
         /// captured program block, at each program's own offset, and none of
         /// those runs had a delayed finish set.
         #[test]
-        fn duration_follows_the_temperature_field() {
+        fn keep_warm_duration_follows_the_temperature_field() {
             // The 07:09:46 program 1, 07:10:32 program 3 and 07:10:15
             // program 4 blocks from the tests above.
             let p1 = params_of(&[
@@ -1240,7 +1243,7 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
                 0x00, 0x00, 0x00, 0x00, 0x01, 0x1C,
             ]);
             for p in [p1, p3, p4] {
-                assert_eq!(p.duration_minutes(), Some(720));
+                assert_eq!(p.keep_warm_duration_minutes(), Some(720));
                 assert_eq!(p.scheduled_finish_in_minutes(), None);
             }
         }

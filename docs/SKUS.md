@@ -30,7 +30,7 @@ limitation, not a Govee2MQTT limitation.
 |**Lights / LED Strips**|Newer Wi-Fi models — enable in the Govee Home app for local control of color, brightness, and power|Most Wi-Fi models — required for scenes and effects|Most Wi-Fi models — enables fast status updates|
 |**Humidifiers**|Not supported|Most models work, but control may be limited. Some night lights can't be fully controlled due to Govee firmware bugs.|H7160 only (night light control)|
 |**Kettles**|Not supported|Tested with H7171, H7173|Not supported|
-|**Rice cookers**|Not supported|Not supported — Govee's Platform API does not list them|H7180 only, read-only: the active program, its set temperature, duration and delayed finish. Needs your Govee account email and password, because the H7180 appears only in the account device list.|
+|**Rice cookers**|Not supported|Not supported — Govee's Platform API does not list them|H7180 only, read-only: the active program, its set temperature, keep-warm duration and delayed finish. Needs your Govee account email and password, because the H7180 appears only in the account device list.|
 |**Fans, Purifiers**|Not supported|Exposed as a Home Assistant `fan` entity. Power always; a speed slider and preset modes where the model's own work-mode metadata reports them; oscillation where the model has it. Speed detection is derived from that metadata rather than a per-SKU list, so untested models are expected to work. Verified against H7111, H7121 and H7124 metadata. H7101 and H7102 (Govee tower fans) were reported working before this fork added the `fan` platform.|Not supported|
 |**Heaters**|Not supported|Tested with H7130, H7131, H713A, H7135|Not supported|
 |**Plugs**|Not supported|Limited — Govee's API for plugs has known bugs|Not supported|
