@@ -722,9 +722,11 @@ impl EntityInstance for RiceCookerProgramSensor {
 ///
 /// `None` means no parameter block has arrived since the bridge started (the
 /// cooker only reports when used): the last published value stays, rather than
-/// being overwritten with an empty state. A block that did arrive but whose
-/// program has no known temperature field still publishes an empty state, so a
-/// stale temperature from another program is not left standing.
+/// being overwritten. A block that did arrive but whose program has no known
+/// temperature field (or whose temperature is implausible) publishes the
+/// unknown measurement, so a stale temperature from another program is not
+/// left standing. An empty payload would not do that: Home Assistant ignores
+/// an empty state on a numeric sensor.
 fn rice_cooker_set_temperature_state(
     device: &ServiceDevice,
     scale: crate::temperature::TemperatureScale,
@@ -736,7 +738,7 @@ fn rice_cooker_set_temperature_state(
                 TemperatureValue::new(f64::from(centi_f) / 100.0, TemperatureUnits::Fahrenheit);
             format!("{:.2}", temperature.as_unit(scale.into()).value())
         }
-        None => "".to_string(),
+        None => UNKNOWN_MEASUREMENT.to_string(),
     })
 }
 
@@ -1182,14 +1184,37 @@ mod test {
     }
 
     /// The cooker did report, but for a program whose temperature field is not known:
-    /// the empty state stays, so no stale temperature from another program is left up.
+    /// the unknown measurement is published, so no stale temperature from another
+    /// program is left up. It must not be an empty payload, which Home Assistant
+    /// ignores on a numeric sensor.
     #[test]
     fn reported_block_without_a_known_temperature_still_clears_it() {
         let mut device = cooker();
         let mut params = program_3_params();
         params.program = 9;
         device.set_rice_cooker_params(params);
-        let shown = rice_cooker_set_temperature_state(&device, TemperatureScale::Celsius);
-        assert_eq!(shown.as_deref(), Some(""));
+        for scale in [TemperatureScale::Celsius, TemperatureScale::Fahrenheit] {
+            let shown = rice_cooker_set_temperature_state(&device, scale);
+            assert_eq!(shown.as_deref(), Some(UNKNOWN_MEASUREMENT));
+        }
+    }
+
+    /// A known layout whose temperature field holds a value outside the
+    /// plausible window is not a reading either: it clears the previous one
+    /// the same way.
+    #[test]
+    fn implausible_temperature_on_a_known_layout_is_published_as_unknown() {
+        for raw in [[0x00, 0x10], [0xFF, 0xFF]] {
+            let mut device = cooker();
+            let mut params = program_3_params();
+            params.params[5..7].copy_from_slice(&raw);
+            device.set_rice_cooker_params(params);
+            let shown = rice_cooker_set_temperature_state(&device, TemperatureScale::Celsius);
+            assert_eq!(
+                shown.as_deref(),
+                Some(UNKNOWN_MEASUREMENT),
+                "raw {raw:02X?}"
+            );
+        }
     }
 }
