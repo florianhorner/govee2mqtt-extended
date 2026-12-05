@@ -1,0 +1,41 @@
+== status sensor: per-poll stamps out of the attributes - local checks 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 0913f81 (tree 5535a6e7825c).
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 366 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.56s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 367 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.47s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test hass_mqtt::sensor::test::attributes_carry_no_poll_stamp_but_keep_the_content ... ok
+test hass_mqtt::sensor::test::real_change_still_changes_attributes ... ok
+test hass_mqtt::sensor::test::repeated_poll_leaves_attributes_unchanged ... ok
+test hass_mqtt::sensor::test::summary_follows_the_age_of_the_last_poll ... ok
+
+== negative control ==
+With the line that removes `updated` from each projection replaced by a no-op, the same tests give:
+test hass_mqtt::sensor::test::attributes_carry_no_poll_stamp_but_keep_the_content ... FAILED
+test hass_mqtt::sensor::test::repeated_poll_leaves_attributes_unchanged ... FAILED
+test result: FAILED. 14 passed; 2 failed; 0 ignored; 0 measured; 350 filtered out; finished in 0.01s
