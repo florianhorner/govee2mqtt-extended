@@ -61,6 +61,10 @@ may well be sitting in your inbox already. Govee2MQTT will not request another
 one for 15 minutes, because a second code invalidates the first — so restarting
 inside that window will not send a new email.
 
+Rarely, two emails arrive close together, because Tap-to-Run and device
+discovery can both sign in at the same moment. Use the code from the newest
+email; the earlier one no longer works.
+
 In both cases the 2FA instructions above still apply and `govee_2fa_code` is
 still the setting to fill in. Do **not** follow the "remove your Govee API
 credentials" suggestion that appears further down that log message — that

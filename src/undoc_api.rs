@@ -443,7 +443,7 @@ pub struct UndocApiArguments {
 /// Resolve a config value from a CLI/HA-config field first, falling back to
 /// an environment variable. Three accessors on `UndocApiArguments` share this
 /// shape; collapsing them into one helper keeps future credential additions
-/// (community login, IoT cert) honest.
+/// (IoT cert, further credentials) honest.
 fn opt_arg_or_env(field: &Option<String>, env_var: &str) -> anyhow::Result<Option<String>> {
     match field {
         Some(v) => Ok(Some(v.clone())),
@@ -738,8 +738,12 @@ impl GoveeUndocumentedApi {
     ///
     /// Best-effort, not a lock: `cache_get_inner` builds a fresh `Topic` (and so
     /// a fresh per-key listener map) on every call, so two concurrent logins
-    /// could both miss the marker. Not reachable today -- initial discovery in
-    /// `serve` is sequential and bails before the periodic task is spawned.
+    /// could both miss the marker. Initial discovery in `serve` is sequential
+    /// and bails before the periodic discovery task is spawned. After that,
+    /// the Tap-to-Run fetch (HA registration, the web UI's one-click
+    /// endpoints, scene commands) also calls `login_account_cached`. If the
+    /// cached account login has expired and Govee asks for 2FA, one of those
+    /// racing the periodic discovery can send a second email.
     async fn request_2fa_code_cached<Fut>(
         &self,
         cache: &sqlite_cache::Cache,
@@ -941,68 +945,6 @@ impl GoveeUndocumentedApi {
         Ok(resp)
     }
 
-    pub fn invalidate_community_login(&self) {
-        crate::cache::invalidate_key("undoc-api", "community-login").ok();
-    }
-
-    /// Login to community-api.govee.com and return the bearer token
-    pub async fn login_community(&self) -> anyhow::Result<String> {
-        cache_get(
-            CacheGetOptions {
-                topic: "undoc-api",
-                key: "community-login",
-                soft_ttl: ONE_DAY,
-                hard_ttl: HALF_DAY,
-                negative_ttl: Duration::from_secs(10),
-                allow_stale: false,
-            },
-            async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(60))
-                    .build()?
-                    .request(Method::POST, "https://community-api.govee.com/os/v1/login")
-                    .json(&serde_json::json!({
-                        "email": self.email,
-                        "password": self.password,
-                    }))
-                    .send()
-                    .await?;
-
-                #[derive(Deserialize, Debug)]
-                #[allow(non_snake_case, dead_code)]
-                struct Response {
-                    data: ResponseData,
-                    message: String,
-                    status: u64,
-                }
-
-                #[derive(Deserialize, Debug)]
-                #[allow(non_snake_case, dead_code)]
-                struct ResponseData {
-                    email: String,
-                    expiredAt: u64,
-                    headerUrl: String,
-                    id: u64,
-                    nickName: String,
-                    token: String,
-                }
-
-                let resp: Response = http_response_body(response).await?;
-
-                let ts_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("unix epoch in the past")
-                    .as_millis();
-
-                let ttl_ms = resp.data.expiredAt as u128 - ts_ms;
-                let ttl = Duration::from_millis(ttl_ms as u64).min(ONE_DAY);
-
-                Ok(CacheComputeResult::WithTtl(resp.data.token, ttl))
-            },
-        )
-        .await
-    }
-
     pub async fn get_scenes_for_device(sku: &str) -> anyhow::Result<Vec<LightEffectCategory>> {
         let key = format!("scenes-{sku}");
 
@@ -1070,52 +1012,60 @@ impl GoveeUndocumentedApi {
         }])
     }
 
-    pub async fn get_saved_one_click_shortcuts(
-        &self,
-        community_token: &str,
-    ) -> anyhow::Result<Vec<OneClickComponent>> {
+    /// Fetch the saved Tap-to-Run (One-Click) shortcuts.
+    ///
+    /// Uses the Govee account token from `login_account_cached`. Govee retired
+    /// the separate community login this endpoint used to take: by November
+    /// 2026 it answered that token with an embedded 401, and later the
+    /// `community-api.govee.com` host stopped resolving. Using the account
+    /// token follows the approach of UPEngineer's fix for upstream
+    /// wez/govee2mqtt#737 and of homebridge-govee.
+    pub async fn get_saved_one_click_shortcuts(&self) -> anyhow::Result<Vec<OneClickComponent>> {
         cache_get(
-            CacheGetOptions {
-                topic: "undoc-api",
-                key: "one-click-shortcuts",
-                soft_ttl: ONE_DAY,
-                hard_ttl: ONE_WEEK,
-                negative_ttl: Duration::from_secs(1),
-                allow_stale: true,
-            },
-            async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()?
-                    .request(
-                        Method::GET,
-                        "https://app2.govee.com/bff-app/v1/exec-plat/home",
-                    )
-                    .header("Authorization", format!("Bearer {community_token}"))
-                    .header("appVersion", APP_VERSION)
-                    .header("clientId", &self.client_id)
-                    .header("clientType", "1")
-                    .header("iotVersion", "0")
-                    .header("timestamp", ms_timestamp())
-                    .header("User-Agent", user_agent())
-                    .send()
-                    .await?;
-
-                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                    self.invalidate_community_login();
-                }
-
-                let resp: OneClickResponse = http_response_body(response).await?;
-
-                Ok(CacheComputeResult::Value(resp.data.components))
-            },
+            one_click_cache_options(),
+            fetch_one_clicks_with(
+                async { Ok(self.login_account_cached().await?.token) },
+                |token| async move {
+                    one_click_fetch_from(self.send_one_click_request(&token).await).await
+                },
+                || self.invalidate_account_login(),
+            ),
         )
         .await
     }
 
+    async fn send_one_click_request(&self, token: &str) -> anyhow::Result<reqwest::Response> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let request = self.build_one_click_request(&client, token)?;
+        Ok(client.execute(request).await?)
+    }
+
+    /// Build the Tap-to-Run list request, authorized with the account token.
+    /// Split from the send so a test can check the request without a network.
+    fn build_one_click_request(
+        &self,
+        client: &reqwest::Client,
+        token: &str,
+    ) -> anyhow::Result<reqwest::Request> {
+        Ok(client
+            .request(
+                Method::GET,
+                "https://app2.govee.com/bff-app/v1/exec-plat/home",
+            )
+            .header("Authorization", format!("Bearer {token}"))
+            .header("appVersion", APP_VERSION)
+            .header("clientId", &self.client_id)
+            .header("clientType", "1")
+            .header("iotVersion", "0")
+            .header("timestamp", ms_timestamp())
+            .header("User-Agent", user_agent())
+            .build()?)
+    }
+
     pub async fn parse_one_clicks(&self) -> anyhow::Result<Vec<ParsedOneClick>> {
-        let token = self.login_community().await?;
-        let res = self.get_saved_one_click_shortcuts(&token).await?;
+        let res = self.get_saved_one_click_shortcuts().await?;
         let mut result = vec![];
 
         for group in res {
@@ -1139,6 +1089,89 @@ impl GoveeUndocumentedApi {
         }
         Ok(result)
     }
+}
+
+/// Cache settings for the saved Tap-to-Run list.
+///
+/// `allow_stale` keeps the last good list when Govee's login or the request
+/// fails, so a login outage does not remove every Tap-to-Run scene.
+/// `negative_ttl` sets how often a failing refresh, including its account
+/// login, runs again: at most once per 5 minutes instead of on every scene
+/// command or web UI load. The stale path re-arms the entry at
+/// `now + negative_ttl`, so this is also the retry interval while a stale list
+/// is being served.
+fn one_click_cache_options() -> CacheGetOptions<'static> {
+    CacheGetOptions {
+        topic: "undoc-api",
+        key: "one-click-shortcuts",
+        soft_ttl: ONE_DAY,
+        hard_ttl: ONE_WEEK,
+        negative_ttl: Duration::from_secs(5 * 60),
+        allow_stale: true,
+    }
+}
+
+/// One Tap-to-Run list request. `unauthorized` is read from the HTTP status
+/// before the body is parsed: `http_response_body` turns a non-2xx status into
+/// a plain error, so a 401 cannot be recognized afterwards.
+struct OneClickFetch {
+    unauthorized: bool,
+    result: anyhow::Result<Vec<OneClickComponent>>,
+}
+
+/// Classify one Tap-to-Run list response into a `OneClickFetch`.
+async fn one_click_fetch_from(sent: anyhow::Result<reqwest::Response>) -> OneClickFetch {
+    let response = match sent {
+        Ok(response) => response,
+        Err(err) => {
+            return OneClickFetch {
+                unauthorized: false,
+                result: Err(err),
+            }
+        }
+    };
+    let unauthorized = response.status() == reqwest::StatusCode::UNAUTHORIZED;
+    let result = http_response_body::<OneClickResponse>(response)
+        .await
+        .map(|resp| resp.data.components);
+    OneClickFetch {
+        unauthorized,
+        result,
+    }
+}
+
+/// Compute step for the Tap-to-Run cache entry.
+///
+/// The login error is flattened into a plain error on purpose. Account login
+/// failures for 2FA (454/455) and 5xx carry a `NoCacheError` marker so the
+/// `account-info` entry is retried right away; inside this compute step the
+/// same marker would make `cache_get` skip the stale fallback and drop every
+/// Tap-to-Run scene. The flattened text is the login error's own Display
+/// output, which is already redacted.
+///
+/// An HTTP 401 drops the cached account login so the next attempt signs in
+/// fresh, as `get_device_list` already does. A 401 that Govee embeds in a 200
+/// body is not acted on here; the stale list is served until `account-info`
+/// expires.
+async fn fetch_one_clicks_with<L, F, FF, I>(
+    login: L,
+    fetch: F,
+    invalidate_login: I,
+) -> anyhow::Result<CacheComputeResult<Vec<OneClickComponent>>>
+where
+    L: Future<Output = anyhow::Result<Redacted<String>>>,
+    F: FnOnce(Redacted<String>) -> FF,
+    FF: Future<Output = OneClickFetch>,
+    I: FnOnce(),
+{
+    let token = login
+        .await
+        .map_err(|err| anyhow::anyhow!("Govee account login for Tap-to-Run failed: {err:#}"))?;
+    let fetched = fetch(token).await;
+    if fetched.unauthorized {
+        invalidate_login();
+    }
+    Ok(CacheComputeResult::Value(fetched.result?))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1742,6 +1775,525 @@ mod test {
         let resp: OneClickResponse =
             from_json(include_str!("../test-data/undoc-one-click.json")).unwrap();
         k9::assert_matches_snapshot!(format!("{resp:#?}"));
+    }
+
+    fn sample_one_clicks() -> Vec<OneClickComponent> {
+        let resp: OneClickResponse =
+            from_json(include_str!("../test-data/undoc-one-click.json")).unwrap();
+        resp.data.components
+    }
+
+    /// Seed a successful list whose soft TTL has already run out, so the next
+    /// read recomputes and may fall back to it.
+    async fn seed_stale_one_clicks(cache: &sqlite_cache::Cache) -> usize {
+        let seeded = sample_one_clicks();
+        let count = seeded.len();
+        let options = CacheGetOptions {
+            soft_ttl: Duration::ZERO,
+            ..one_click_cache_options()
+        };
+        cache_get_inner(cache, options, async {
+            Ok::<_, anyhow::Error>(CacheComputeResult::Value(seeded))
+        })
+        .await
+        .expect("seed stale one-click list");
+        count
+    }
+
+    struct OneClickCalls {
+        login: AtomicUsize,
+        fetch: AtomicUsize,
+        invalidate: AtomicUsize,
+    }
+
+    impl OneClickCalls {
+        fn new() -> Self {
+            Self {
+                login: AtomicUsize::new(0),
+                fetch: AtomicUsize::new(0),
+                invalidate: AtomicUsize::new(0),
+            }
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.login.load(Ordering::SeqCst),
+                self.fetch.load(Ordering::SeqCst),
+                self.invalidate.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    async fn run_one_click_refresh(
+        cache: &sqlite_cache::Cache,
+        calls: &OneClickCalls,
+        login: anyhow::Result<Redacted<String>>,
+        fetched: impl FnOnce() -> OneClickFetch,
+    ) -> anyhow::Result<Vec<OneClickComponent>> {
+        cache_get_inner(
+            cache,
+            one_click_cache_options(),
+            fetch_one_clicks_with(
+                async {
+                    calls.login.fetch_add(1, Ordering::SeqCst);
+                    login
+                },
+                |token| {
+                    assert_eq!(token.as_str(), "account-token");
+                    calls.fetch.fetch_add(1, Ordering::SeqCst);
+                    async move { fetched() }
+                },
+                || {
+                    calls.invalidate.fetch_add(1, Ordering::SeqCst);
+                },
+            ),
+        )
+        .await
+    }
+
+    fn account_token() -> anyhow::Result<Redacted<String>> {
+        Ok(Redacted("account-token".to_string()))
+    }
+
+    #[tokio::test]
+    async fn one_click_2fa_login_failure_keeps_the_stale_list() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+        let login_err = anyhow::Error::from(build_2fa_error(454, false).unwrap());
+
+        let list = run_one_click_refresh(&cache, &calls, Err(login_err), || {
+            unreachable!("fetch must not run without a token")
+        })
+        .await
+        .expect("a 2FA login failure must fall back to the stale list");
+
+        assert_eq!(list.len(), seeded);
+        assert_eq!(calls.counts(), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn one_click_no_cache_login_failure_keeps_the_stale_list() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+        let login_err = anyhow::Error::from(NoCacheError(anyhow::anyhow!(
+            "Govee login returned HTTP 503"
+        )));
+
+        let list = run_one_click_refresh(&cache, &calls, Err(login_err), || {
+            unreachable!("fetch must not run without a token")
+        })
+        .await
+        .expect("a NoCacheError login failure must fall back to the stale list");
+
+        assert_eq!(list.len(), seeded);
+        assert_eq!(calls.counts(), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn one_click_http_401_drops_the_account_login_and_keeps_the_stale_list() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+
+        let list = run_one_click_refresh(&cache, &calls, account_token(), || OneClickFetch {
+            unauthorized: true,
+            result: Err(anyhow::anyhow!("HTTP 401 Unauthorized")),
+        })
+        .await
+        .expect("an HTTP 401 must fall back to the stale list");
+
+        assert_eq!(list.len(), seeded);
+        assert_eq!(calls.counts(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn one_click_response_http_401_is_unauthorized() {
+        let body = b"{}".to_vec();
+        let (response, server) = fetch_test_http_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            TestHttpBody::Chunked(vec![body]),
+        )
+        .await
+        .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_response_embedded_401_is_not_unauthorized() {
+        let body = br#"{"status":401,"message":"token invalid"}"#.to_vec();
+        let (response, server) =
+            fetch_test_http_response(reqwest::StatusCode::OK, TestHttpBody::Chunked(vec![body]))
+                .await
+                .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_response_send_error_is_not_unauthorized() {
+        let fetched = one_click_fetch_from(Err(anyhow::anyhow!("connect timed out"))).await;
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_embedded_401_does_not_drop_the_account_login() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+
+        let list = run_one_click_refresh(&cache, &calls, account_token(), || OneClickFetch {
+            unauthorized: false,
+            result: Err(anyhow::anyhow!("embedded status 401")),
+        })
+        .await
+        .expect("an embedded 401 must fall back to the stale list");
+
+        assert_eq!(list.len(), seeded);
+        assert_eq!(calls.counts(), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn one_click_stale_list_is_not_refreshed_again_within_negative_ttl() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+
+        let first =
+            run_one_click_refresh(&cache, &calls, Err(anyhow::anyhow!("login failed")), || {
+                unreachable!("fetch must not run without a token")
+            })
+            .await
+            .expect("stale list");
+        let second = cache_get_inner(
+            &cache,
+            one_click_cache_options(),
+            fetch_one_clicks_with(
+                async { unreachable!("the re-armed stale entry must be served without a login") },
+                |_token| async { unreachable!("no fetch") },
+                || unreachable!("no invalidate"),
+            ),
+        )
+        .await
+        .expect("re-armed stale list");
+
+        assert_eq!(first.len(), seeded);
+        assert_eq!(second.len(), seeded);
+        assert_eq!(calls.counts(), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn one_click_2fa_login_failure_without_prior_list_is_negative_cached() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+        let login_err = anyhow::Error::from(build_2fa_error(454, false).unwrap());
+
+        let first = run_one_click_refresh(&cache, &calls, Err(login_err), || {
+            unreachable!("fetch must not run without a token")
+        })
+        .await;
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("a negative-cached failure must not refetch")
+        })
+        .await;
+
+        assert!(first.is_err());
+        assert!(second.is_err());
+        assert_eq!(calls.counts(), (1, 0, 0));
+    }
+
+    #[test]
+    fn one_click_request_uses_the_account_token() {
+        let api = GoveeUndocumentedApi::new("a@b.com", "pw");
+        let request = api
+            .build_one_click_request(&reqwest::Client::new(), "account-token")
+            .expect("build request");
+
+        assert_eq!(request.method(), Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            "https://app2.govee.com/bff-app/v1/exec-plat/home"
+        );
+        let header = |name: &str| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(
+            header("Authorization").as_deref(),
+            Some("Bearer account-token")
+        );
+        assert_eq!(header("clientId").as_deref(), Some(api.client_id.as_str()));
+        assert_eq!(header("appVersion").as_deref(), Some(APP_VERSION));
+    }
+
+    #[tokio::test]
+    async fn invalidate_account_login_removes_the_cached_login() {
+        let options = || CacheGetOptions {
+            topic: "undoc-api",
+            key: "account-info",
+            soft_ttl: HALF_DAY,
+            hard_ttl: HALF_DAY,
+            negative_ttl: Duration::from_secs(10),
+            allow_stale: false,
+        };
+        let computed = AtomicUsize::new(0);
+        let login = || async {
+            computed.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, anyhow::Error>(CacheComputeResult::Value("token".to_string()))
+        };
+
+        let _: String = cache_get(options(), login()).await.expect("first login");
+        let _: String = cache_get(options(), login()).await.expect("cached login");
+        assert_eq!(computed.load(Ordering::SeqCst), 1);
+
+        GoveeUndocumentedApi::new("a@b.com", "pw").invalidate_account_login();
+        let _: String = cache_get(options(), login()).await.expect("fresh login");
+        assert_eq!(computed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn one_click_retries_once_the_stale_window_has_passed() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let options = || CacheGetOptions {
+            negative_ttl: Duration::ZERO,
+            ..one_click_cache_options()
+        };
+        let logins = AtomicUsize::new(0);
+        let failing_refresh = || {
+            fetch_one_clicks_with(
+                async {
+                    logins.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow::anyhow!("login failed"))
+                },
+                |_token| async { unreachable!("no token") },
+                || unreachable!("no invalidate"),
+            )
+        };
+
+        let first = cache_get_inner(&cache, options(), failing_refresh())
+            .await
+            .expect("stale list");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let second = cache_get_inner(&cache, options(), failing_refresh())
+            .await
+            .expect("stale list again");
+
+        assert_eq!(first.len(), seeded);
+        assert_eq!(second.len(), seeded);
+        assert_eq!(logins.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn one_click_failure_retries_once_the_negative_window_has_passed() {
+        let cache = fresh_cache();
+        let options = || CacheGetOptions {
+            negative_ttl: Duration::ZERO,
+            ..one_click_cache_options()
+        };
+        let logins = AtomicUsize::new(0);
+        let failing_refresh = || {
+            fetch_one_clicks_with(
+                async {
+                    logins.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow::anyhow!("login failed"))
+                },
+                |_token| async { unreachable!("no token") },
+                || unreachable!("no invalidate"),
+            )
+        };
+
+        let first: anyhow::Result<Vec<OneClickComponent>> =
+            cache_get_inner(&cache, options(), failing_refresh()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let second: anyhow::Result<Vec<OneClickComponent>> =
+            cache_get_inner(&cache, options(), failing_refresh()).await;
+
+        assert!(first.is_err());
+        assert!(second.is_err());
+        assert_eq!(logins.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn one_click_success_is_cached() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+        let expected = sample_one_clicks().len();
+
+        let first = run_one_click_refresh(&cache, &calls, account_token(), || OneClickFetch {
+            unauthorized: false,
+            result: Ok(sample_one_clicks()),
+        })
+        .await
+        .expect("successful fetch");
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("a fresh entry must be served from the cache")
+        })
+        .await
+        .expect("cached list");
+
+        assert_eq!(first.len(), expected);
+        assert_eq!(second.len(), expected);
+        assert_eq!(calls.counts(), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn one_click_failure_without_prior_list_is_negative_cached_for_five_minutes() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+
+        let first = run_one_click_refresh(&cache, &calls, account_token(), || OneClickFetch {
+            unauthorized: false,
+            result: Err(anyhow::anyhow!("request timed out")),
+        })
+        .await;
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("a negative-cached failure must not refetch")
+        })
+        .await;
+
+        assert!(first.is_err());
+        assert!(second.is_err());
+        assert_eq!(calls.counts(), (1, 1, 0));
+        assert_eq!(
+            one_click_cache_options().negative_ttl,
+            Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn one_click_response_http_200_returns_components() {
+        let body = include_bytes!("../test-data/undoc-one-click.json").to_vec();
+        let (response, server) =
+            fetch_test_http_response(reqwest::StatusCode::OK, TestHttpBody::Chunked(vec![body]))
+                .await
+                .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert_eq!(
+            fetched.result.expect("a 200 list must parse").len(),
+            sample_one_clicks().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn one_click_response_http_500_is_not_unauthorized() {
+        let body = b"{}".to_vec();
+        let (response, server) = fetch_test_http_response(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            TestHttpBody::Chunked(vec![body]),
+        )
+        .await
+        .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    /// A 200 body that is otherwise a valid list but carries an embedded 401
+    /// must still fail, so the stale list is served instead of an empty one.
+    #[tokio::test]
+    async fn one_click_response_well_formed_embedded_401_is_an_error() {
+        let body = br#"{"data":{"components":[]},"message":"token invalid","status":401}"#.to_vec();
+        let (response, server) =
+            fetch_test_http_response(reqwest::StatusCode::OK, TestHttpBody::Chunked(vec![body]))
+                .await
+                .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        assert!(!fetched.unauthorized);
+        assert!(fetched.result.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_click_loopback_http_401_drops_the_login_and_keeps_the_stale_list() {
+        let cache = fresh_cache();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let calls = OneClickCalls::new();
+        let (response, server) = fetch_test_http_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            TestHttpBody::Chunked(vec![b"{}".to_vec()]),
+        )
+        .await
+        .expect("loopback response");
+        let fetched = one_click_fetch_from(Ok(response)).await;
+        server.join().unwrap().unwrap();
+
+        let list = run_one_click_refresh(&cache, &calls, account_token(), || fetched)
+            .await
+            .expect("an HTTP 401 must fall back to the stale list");
+
+        assert_eq!(list.len(), seeded);
+        assert_eq!(calls.counts(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn one_click_http_401_without_prior_list_drops_the_login_and_is_negative_cached() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+
+        let first = run_one_click_refresh(&cache, &calls, account_token(), || OneClickFetch {
+            unauthorized: true,
+            result: Err(anyhow::anyhow!("HTTP 401 Unauthorized")),
+        })
+        .await;
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("a negative-cached failure must not refetch")
+        })
+        .await;
+
+        assert!(first.is_err());
+        assert!(second.is_err());
+        assert_eq!(calls.counts(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn one_click_login_failure_is_flattened_and_labelled() {
+        let cache = fresh_cache();
+        let calls = OneClickCalls::new();
+        let login_err = anyhow::Error::from(NoCacheError(anyhow::anyhow!(
+            "Govee login returned HTTP 503"
+        )));
+
+        let err = run_one_click_refresh(&cache, &calls, Err(login_err), || {
+            unreachable!("fetch must not run without a token")
+        })
+        .await
+        .expect_err("a login failure without a prior list must fail");
+        let second = run_one_click_refresh(&cache, &calls, account_token(), || {
+            unreachable!("the flattened failure must be negative-cached")
+        })
+        .await;
+
+        assert!(err.downcast_ref::<NoCacheError>().is_none());
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("Govee account login for Tap-to-Run failed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Govee login returned HTTP 503"),
+            "{rendered}"
+        );
+        assert!(second.is_err());
+        assert_eq!(calls.counts(), (1, 0, 0));
     }
 
     #[test]
