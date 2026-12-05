@@ -224,6 +224,25 @@ impl PacketManager {
             g,
             b,
         ));
+        // H7180 rice cooker report frames. Decode-only: the write
+        // direction has never been captured, so no encoder exists and
+        // none is fabricated. See the type docs for the evidence trail.
+        all_codecs.push(PacketCodec::new(
+            &["H7180"],
+            NotifyRiceCookerActiveProgram::encode,
+            NotifyRiceCookerActiveProgram::decode,
+        ));
+        all_codecs.push(PacketCodec::new(
+            &["H7180"],
+            NotifyRiceCookerProgramPhase::encode,
+            NotifyRiceCookerProgramPhase::decode,
+        ));
+        all_codecs.push(PacketCodec::new(
+            &["H7180"],
+            NotifyRiceCookerProgramParams::encode,
+            NotifyRiceCookerProgramParams::decode,
+        ));
+
         all_codecs.push(PacketCodec::new(
             &["Generic:Light"],
             SetSceneCode::encode,
@@ -508,6 +527,214 @@ pub struct SetDevicePower {
     pub on: bool,
 }
 
+/// Validate a 20-byte `0xaa`-prefixed rice cooker report frame and
+/// return its body (everything between the `0xaa` marker and the
+/// trailing checksum). The final byte is an XOR of the preceding 19;
+/// that held for every one of the 201 `0xaa` frames in the 2026-09-01
+/// H7180/H717A/H7102 account-topic capture, so a mismatch here means
+/// the frame is not something we understand and it falls through to
+/// [`GoveeBlePacket::Generic`].
+fn rice_cooker_report_body(data: &[u8]) -> anyhow::Result<&[u8]> {
+    anyhow::ensure!(data.len() == 20, "rice cooker reports are 20 bytes");
+    anyhow::ensure!(data[0] == 0xaa, "not an 0xaa report frame");
+    anyhow::ensure!(
+        calculate_checksum(&data[..19]) == data[19],
+        "xor checksum mismatch"
+    );
+    Ok(&data[1..19])
+}
+
+/// `AA 05 00 <program>` from the H7180 rice cooker: the currently
+/// active program slot, `0` when the cooker is in standby. Observed
+/// live on 2026-09-01: the value moved
+/// `0 -> 1 -> 0 -> 4 -> 0 -> 3 -> 0` in lockstep with programs being
+/// started and stopped from the Govee app, and every `AA 19` frame in
+/// the same bursts mirrored the same id. The same `aa 05 00` family
+/// carries the active mode/slot on the H7160 humidifier and the
+/// H7171/H717A kettles (homebridge-govee `kettle.js` function `0500`).
+/// [`rice_cooker_program_name`] maps the ids to the appliance's program
+/// names.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct NotifyRiceCookerActiveProgram {
+    pub program: u8,
+}
+
+impl NotifyRiceCookerActiveProgram {
+    fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("NotifyRiceCookerActiveProgram is a device report; no encoder");
+    }
+
+    fn decode(data: &[u8]) -> anyhow::Result<GoveeBlePacket> {
+        let body = rice_cooker_report_body(data)?;
+        anyhow::ensure!(
+            body[0] == 0x05 && body[1] == 0x00,
+            "not an active-program frame"
+        );
+        anyhow::ensure!(
+            body[3..].iter().all(|&b| b == 0),
+            "unexpected trailing data"
+        );
+        Ok(GoveeBlePacket::NotifyRiceCookerActiveProgram(Self {
+            program: body[2],
+        }))
+    }
+}
+
+/// `AA 19 <program> <phase>` from the H7180 rice cooker. In the
+/// 2026-09-01 capture `<program>` always matched the id in the
+/// `AA 05 00` frame of the same burst (including `3`, which does not
+/// exist in the kettle dialect, where `aa 19` byte 2 is a heating
+/// state instead — the cooker evidently repurposed the family).
+/// `<phase>` was `2` while program 1 ran and `1` for programs 3/4;
+/// its meaning is unconfirmed, so it is surfaced only as a raw
+/// diagnostic attribute.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct NotifyRiceCookerProgramPhase {
+    pub program: u8,
+    pub phase: u8,
+}
+
+impl NotifyRiceCookerProgramPhase {
+    fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("NotifyRiceCookerProgramPhase is a device report; no encoder");
+    }
+
+    fn decode(data: &[u8]) -> anyhow::Result<GoveeBlePacket> {
+        let body = rice_cooker_report_body(data)?;
+        anyhow::ensure!(body[0] == 0x19, "not a program-phase frame");
+        anyhow::ensure!(
+            body[3..].iter().all(|&b| b == 0),
+            "unexpected trailing data"
+        );
+        Ok(GoveeBlePacket::NotifyRiceCookerProgramPhase(Self {
+            program: body[1],
+            phase: body[2],
+        }))
+    }
+}
+
+/// `AA 05 <program != 0> <params...>` from the H7180 rice cooker: the
+/// parameter block of a program. The layout is program-specific, but
+/// every program observed on 2026-09-01 carried the block
+/// `01 <temp:u16be> 02 D0` at a fixed per-program offset, where
+/// `<temp>` is hundredths of a degree Fahrenheit — the same scaling
+/// homebridge-govee documents for the kettle family ("two bytes of
+/// hundredths of a degree fahrenheit") and the same capture's H717A
+/// `aa 10 01 1C 84` = 73.00°F corroborates. The captured cooker values
+/// were 13100/14900/11300 centi-°F = 131/149/113°F = exactly 55/65/45°C,
+/// moving only when a temperature was changed in the Govee app, so this
+/// is read as a set-point, not a probe reading. `0x02D0` (720 minutes =
+/// 12h) is the keep-warm duration: it read 720 in every program and
+/// halved to 360 when the keep-warm window was changed to 6h.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotifyRiceCookerProgramParams {
+    pub program: u8,
+    /// Raw parameter bytes (frame bytes 3..=18), preserved so the
+    /// undecoded remainder stays visible for protocol work.
+    pub params: [u8; 16],
+}
+
+impl NotifyRiceCookerProgramParams {
+    fn encode(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("NotifyRiceCookerProgramParams is a device report; no encoder");
+    }
+
+    fn decode(data: &[u8]) -> anyhow::Result<GoveeBlePacket> {
+        let body = rice_cooker_report_body(data)?;
+        anyhow::ensure!(body[0] == 0x05, "not a program frame");
+        anyhow::ensure!(body[1] != 0x00, "program 0 is the active-program frame");
+        let mut params = [0u8; 16];
+        params.copy_from_slice(&body[2..]);
+        Ok(GoveeBlePacket::NotifyRiceCookerProgramParams(Self {
+            program: body[1],
+            params,
+        }))
+    }
+
+    /// The program's set temperature in hundredths of a degree
+    /// Fahrenheit, for the program layouts confirmed by the 2026-09-01
+    /// capture. Unknown program ids return `None` rather than guessing
+    /// an offset. The plausibility window is the one homebridge-govee
+    /// applies to kettle temperatures (32.00°F..=230.00°F).
+    pub fn set_temperature_centi_fahrenheit(&self) -> Option<u16> {
+        let idx = self.temperature_index()?;
+        let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
+        (3200..=23000).contains(&value).then_some(value)
+    }
+
+    /// Byte offset of this program's set-temperature field. Established
+    /// by the 2026-09-01 capture and re-confirmed independently on
+    /// 2026-09-02, when the temperature was raised mid-run on the
+    /// appliance and only this field moved (13100 -> 14900, i.e.
+    /// 131 -> 149 degF). Unknown program ids return `None` rather than
+    /// guessing an offset. Every other field below is located relative
+    /// to this one, so they inherit the same per-program safety.
+    fn temperature_index(&self) -> Option<usize> {
+        match self.program {
+            1 => Some(4),
+            3 => Some(5),
+            4 => Some(6),
+            _ => None,
+        }
+    }
+
+    /// The keep-warm duration in minutes, held immediately after the
+    /// temperature field. It is how long the cooker keeps the food warm
+    /// once the program is done, not how long the program cooks.
+    ///
+    /// Confirmed 2026-09-02: all three known program layouts carried
+    /// 720 at this same relative offset whatever the program, and the
+    /// value halved to 360 the instant the keep-warm duration was
+    /// changed from 12h to 6h on the appliance -- which also fixes the
+    /// unit as minutes.
+    pub fn keep_warm_duration_minutes(&self) -> Option<u16> {
+        let idx = self.temperature_index()? + 2;
+        let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
+        (1..=1440).contains(&value).then_some(value)
+    }
+
+    /// Minutes until a delayed program is scheduled to FINISH, or
+    /// `None` when no delayed start is set. Held three bytes before
+    /// the temperature field.
+    ///
+    /// Confirmed 2026-09-02 against two independent schedules set
+    /// minutes apart: rice read 173 for a 01:00 finish and steam read
+    /// 473 for a 06:00 finish, both from 22:07 local -- each landing
+    /// exactly on the requested wall-clock time.
+    ///
+    /// Note this is deliberately NOT sourced from the `AA 16 .. FF FF
+    /// FF FF` frame. That frame looks like a timer and was originally
+    /// guessed to be one, but it stayed pinned at its unset sentinel
+    /// through both schedules above, so it is something else.
+    pub fn scheduled_finish_in_minutes(&self) -> Option<u16> {
+        let idx = self.temperature_index()?.checked_sub(3)?;
+        let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
+        (1..=1440).contains(&value).then_some(value)
+    }
+}
+
+/// Human-readable name for an H7180 program id.
+///
+/// Every mapping here was confirmed on 2026-09-02 by starting each
+/// program on the appliance and noting which one it was, so these are
+/// observations rather than inferences. Unknown ids fall back to the
+/// numeric form rather than inventing a name.
+///
+/// Keep Warm is deliberately absent: it is not a program. It appears as
+/// program 0 with phase 8, which is why phase 8 also shows up in the
+/// tail of a finished Steam run.
+pub fn rice_cooker_program_name(program: u8) -> String {
+    match program {
+        0 => "Standby".to_string(),
+        1 => "Rice".to_string(),
+        2 => "Saute".to_string(),
+        3 => "Steam".to_string(),
+        4 => "Slow Cook".to_string(),
+        5 => "DIY".to_string(),
+        n => format!("Program {n}"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GoveeBlePacket {
     Generic(HexBytes),
@@ -519,6 +746,9 @@ pub enum GoveeBlePacket {
     SetHumidifierMode(SetHumidifierMode),
     NotifyHumidifierAutoMode(HumidifierAutoMode),
     NotifyHumidifierNightlight(NotifyHumidifierNightlightParams),
+    NotifyRiceCookerActiveProgram(NotifyRiceCookerActiveProgram),
+    NotifyRiceCookerProgramPhase(NotifyRiceCookerProgramPhase),
+    NotifyRiceCookerProgramParams(NotifyRiceCookerProgramParams),
 }
 
 #[derive(Debug)]
@@ -797,5 +1027,254 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
         let encoded = Base64HexBytes::encode_for_sku("Generic:Light", &command).unwrap();
         // Three 20-byte frames, base64() splits them per frame for ptReal
         assert_eq!(encoded.base64().len(), 3);
+    }
+
+    /// Every fixture below is a verbatim frame from the 2026-09-01
+    /// H7180 account-topic capture; nothing is
+    /// synthesized. Comments give the burst context.
+    mod rice_cooker {
+        use super::*;
+
+        fn decode(frame: &[u8; 20]) -> GoveeBlePacket {
+            MGR.decode_for_sku("H7180", frame)
+        }
+
+        fn active(program: u8) -> GoveeBlePacket {
+            GoveeBlePacket::NotifyRiceCookerActiveProgram(NotifyRiceCookerActiveProgram { program })
+        }
+
+        // 07:09:35 status burst: cooker idle.
+        const IDLE: [u8; 20] = [
+            0xAA, 0x05, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAF,
+        ];
+        // 07:09:46 / 07:10:32 / 07:10:15: programs started from the app.
+        const PROGRAM_1: [u8; 20] = [
+            0xAA, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAE,
+        ];
+        const PROGRAM_3: [u8; 20] = [
+            0xAA, 0x05, 0x00, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAC,
+        ];
+        const PROGRAM_4: [u8; 20] = [
+            0xAA, 0x05, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAB,
+        ];
+
+        #[test]
+        fn active_program_frames() {
+            assert_eq!(decode(&IDLE), active(0));
+            assert_eq!(decode(&PROGRAM_1), active(1));
+            assert_eq!(decode(&PROGRAM_3), active(3));
+            assert_eq!(decode(&PROGRAM_4), active(4));
+        }
+
+        #[test]
+        fn program_phase_frames() {
+            for (frame, program, phase) in [
+                // idle, program 1 running, program 4, program 3
+                (
+                    [
+                        0xAA, 0x19, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB3,
+                    ],
+                    0,
+                    0,
+                ),
+                (
+                    [
+                        0xAA, 0x19, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB0,
+                    ],
+                    1,
+                    2,
+                ),
+                (
+                    [
+                        0xAA, 0x19, 0x04, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB6,
+                    ],
+                    4,
+                    1,
+                ),
+                (
+                    [
+                        0xAA, 0x19, 0x03, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB1,
+                    ],
+                    3,
+                    1,
+                ),
+            ] {
+                assert_eq!(
+                    decode(&frame),
+                    GoveeBlePacket::NotifyRiceCookerProgramPhase(NotifyRiceCookerProgramPhase {
+                        program,
+                        phase
+                    })
+                );
+            }
+        }
+
+        /// The set temperature moved 131.00°F -> 149.00°F -> 113.00°F
+        /// (= 55/65/45°C) as it was changed in the Govee app.
+        #[test]
+        fn program_1_set_temperature_follows_the_app() {
+            // 07:09:46: program 1 running, set temperature 131.00°F
+            let f1: [u8; 20] = [
+                0xAA, 0x05, 0x01, 0x00, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01, 0x00, 0x2D,
+                0x00, 0x00, 0x2D, 0x02, 0x00, 0x61,
+            ];
+            // 07:09:55: still 149.00°F, but the byte before the
+            // temperature blipped 01 -> 00 (meaning unknown); the
+            // temperature must still decode.
+            let f2: [u8; 20] = [
+                0xAA, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3A, 0x34, 0x02, 0xD0, 0x01, 0x00, 0x2D,
+                0x00, 0x00, 0x2D, 0x02, 0x00, 0x71,
+            ];
+            // 07:10:06: program stopped; residual report with the
+            // trailing fields zeroed keeps the last set temperature.
+            let f3: [u8; 20] = [
+                0xAA, 0x05, 0x01, 0x00, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x75,
+            ];
+            for (frame, centi_f) in [(f1, 13100), (f2, 14900), (f3, 11300)] {
+                match decode(&frame) {
+                    GoveeBlePacket::NotifyRiceCookerProgramParams(p) => {
+                        assert_eq!(p.program, 1);
+                        assert_eq!(p.set_temperature_centi_fahrenheit(), Some(centi_f));
+                    }
+                    other => panic!("expected program params, got {other:?}"),
+                }
+            }
+        }
+
+        /// Programs 3 and 4 carry the same `01 <temp> 02 D0` block at
+        /// their own offsets, preceded by program-specific bytes whose
+        /// meaning is still unknown (0x46=70 for program 3, 0x03/0x78=120
+        /// for program 4).
+        #[test]
+        fn program_3_and_4_set_temperatures() {
+            // 07:10:32: program 3, set temperature 113.00°F (45°C)
+            let p3: [u8; 20] = [
+                0xAA, 0x05, 0x03, 0x00, 0x46, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x01, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x31,
+            ];
+            // 07:10:15: program 4, set temperature 131.00°F (55°C)
+            let p4: [u8; 20] = [
+                0xAA, 0x05, 0x04, 0x03, 0x00, 0x78, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01,
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x1C,
+            ];
+            match decode(&p3) {
+                GoveeBlePacket::NotifyRiceCookerProgramParams(p) => {
+                    assert_eq!(p.program, 3);
+                    assert_eq!(p.set_temperature_centi_fahrenheit(), Some(11300));
+                }
+                other => panic!("expected program params, got {other:?}"),
+            }
+            match decode(&p4) {
+                GoveeBlePacket::NotifyRiceCookerProgramParams(p) => {
+                    assert_eq!(p.program, 4);
+                    assert_eq!(p.set_temperature_centi_fahrenheit(), Some(13100));
+                }
+                other => panic!("expected program params, got {other:?}"),
+            }
+        }
+
+        /// Frames the capture did not explain stay Generic: the other
+        /// status families, a corrupted frame, and the one `AB`-prefixed
+        /// ptReal event (which also fails the XOR checksum by 0x02 —
+        /// the AB dialect's checksum is an open question).
+        #[test]
+        fn unexplained_frames_stay_generic() {
+            // status families 0x22/0x17 (07:09:35 burst)
+            let keep_warm_store: [u8; 20] = [
+                0xAA, 0x22, 0x00, 0x33, 0x2C, 0x02, 0xD0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x45,
+            ];
+            let family_17: [u8; 20] = [
+                0xAA, 0x17, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xBD,
+            ];
+            // PROGRAM_3 with one bit flipped -> checksum no longer matches
+            let mut corrupted = PROGRAM_3;
+            corrupted[3] = 0x02;
+            // 07:09:39 ptReal event frame
+            let pt_real: [u8; 20] = [
+                0xAB, 0x00, 0x01, 0x00, 0x03, 0x02, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0xAA,
+            ];
+            for frame in [keep_warm_store, family_17, corrupted, pt_real] {
+                assert!(
+                    matches!(decode(&frame), GoveeBlePacket::Generic(_)),
+                    "{frame:02X?} must not decode"
+                );
+            }
+        }
+
+        /// Unknown program layouts must not fabricate a temperature, keep-warm
+        /// duration or schedule.
+        #[test]
+        fn unknown_program_yields_no_temperature() {
+            let p = NotifyRiceCookerProgramParams {
+                program: 2,
+                params: [0xFF; 16],
+            };
+            assert_eq!(p.set_temperature_centi_fahrenheit(), None);
+            assert_eq!(p.keep_warm_duration_minutes(), None);
+            assert_eq!(p.scheduled_finish_in_minutes(), None);
+        }
+
+        fn params_of(frame: &[u8; 20]) -> NotifyRiceCookerProgramParams {
+            match decode(frame) {
+                GoveeBlePacket::NotifyRiceCookerProgramParams(p) => p,
+                other => panic!("expected program params, got {other:?}"),
+            }
+        }
+
+        /// 720 minutes (12 h) sits right after the set temperature in every
+        /// captured program block, at each program's own offset, and none of
+        /// those runs had a delayed finish set.
+        #[test]
+        fn keep_warm_duration_follows_the_temperature_field() {
+            // The 07:09:46 program 1, 07:10:32 program 3 and 07:10:15
+            // program 4 blocks from the tests above.
+            let p1 = params_of(&[
+                0xAA, 0x05, 0x01, 0x00, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01, 0x00, 0x2D,
+                0x00, 0x00, 0x2D, 0x02, 0x00, 0x61,
+            ]);
+            let p3 = params_of(&[
+                0xAA, 0x05, 0x03, 0x00, 0x46, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x01, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x31,
+            ]);
+            let p4 = params_of(&[
+                0xAA, 0x05, 0x04, 0x03, 0x00, 0x78, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01,
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x1C,
+            ]);
+            for p in [p1, p3, p4] {
+                assert_eq!(p.keep_warm_duration_minutes(), Some(720));
+                assert_eq!(p.scheduled_finish_in_minutes(), None);
+            }
+        }
+
+        /// The delayed finish is the u16 three bytes before the set
+        /// temperature. Built from the program 3 layout rather than a
+        /// captured frame, so the offset and the 1..=1440 window are pinned.
+        #[test]
+        fn scheduled_finish_is_read_before_the_temperature_field() {
+            let mut p = params_of(&[
+                0xAA, 0x05, 0x03, 0x00, 0x46, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x01, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x31,
+            ]);
+            p.params[2] = 0x00;
+            p.params[3] = 0xAD;
+            assert_eq!(p.scheduled_finish_in_minutes(), Some(173));
+            assert_eq!(p.set_temperature_centi_fahrenheit(), Some(11300));
+
+            p.params[2] = 0x05;
+            p.params[3] = 0xA1;
+            assert_eq!(p.scheduled_finish_in_minutes(), None, "1441 is past a day");
+        }
+
+        #[test]
+        fn program_names() {
+            let names: Vec<String> = (0..=5u8).map(rice_cooker_program_name).collect();
+            assert_eq!(
+                names,
+                ["Standby", "Rice", "Saute", "Steam", "Slow Cook", "DIY"]
+            );
+            assert_eq!(rice_cooker_program_name(9), "Program 9");
+        }
     }
 }

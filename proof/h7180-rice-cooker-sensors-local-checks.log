@@ -1,0 +1,138 @@
+== H7180 rice cooker sensors - local checks 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 5c1233c (tree 2b2846141ffc).
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 381 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.43s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 382 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.46s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test ble::test::rice_cooker::active_program_frames ... ok
+test ble::test::rice_cooker::duration_follows_the_temperature_field ... ok
+test ble::test::rice_cooker::program_3_and_4_set_temperatures ... ok
+test ble::test::rice_cooker::program_phase_frames ... ok
+test ble::test::rice_cooker::program_names ... ok
+test ble::test::rice_cooker::program_1_set_temperature_follows_the_app ... ok
+test ble::test::rice_cooker::unexplained_frames_stay_generic ... ok
+test ble::test::rice_cooker::unknown_program_yields_no_temperature ... ok
+test ble::test::rice_cooker::scheduled_finish_is_read_before_the_temperature_field ... ok
+test hass_mqtt::sensor::test::known_set_temperature_is_converted_to_the_scale ... ok
+test hass_mqtt::sensor::test::params_without_a_program_publish_attributes_only ... ok
+test hass_mqtt::sensor::test::reported_block_without_a_known_temperature_still_clears_it ... ok
+test hass_mqtt::sensor::test::standby_is_a_real_value_and_is_published ... ok
+test hass_mqtt::sensor::test::unknown_program_publishes_nothing ... ok
+test hass_mqtt::sensor::test::unknown_set_temperature_publishes_nothing ... ok
+test service::iot::test::rice_cooker_idle_status_reports_standby ... ok
+test service::iot::test::rice_cooker_multisync_populates_program_state ... ok
+test service::iot::test::rice_cooker_standby_push_clears_active_program ... ok
+test service::quirks::test::h7180_is_a_recognized_rice_cooker_with_no_fabricated_controls ... ok
+
+== negative control ==
+With the three "nothing to say" branches replaced by the old behaviour (an empty state for an unknown program, attributes always published, an empty temperature for an unknown block), the same tests give:
+test hass_mqtt::sensor::test::params_without_a_program_publish_attributes_only ... FAILED
+test hass_mqtt::sensor::test::unknown_program_publishes_nothing ... FAILED
+test hass_mqtt::sensor::test::unknown_set_temperature_publishes_nothing ... FAILED
+test result: FAILED. 15 passed; 3 failed; 0 ignored; 0 measured; 363 filtered out; finished in 0.00s
+
+== re-run after the review fix 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 2283c37.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 382 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.30s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 383 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.39s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test hass_mqtt::sensor::test::reported_block_without_a_known_temperature_still_clears_it ... ok
+test hass_mqtt::sensor::test::implausible_temperature_on_a_known_layout_is_published_as_unknown ... ok
+
+== the same tests against the tree without the fix ==
+$ cargo test --all -- reported_block_without_a_known_temperature_still_clears_it implausible_temperature_on_a_known_layout_is_published_as_unknown
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 378 filtered out
+(both: left Some(""), right Some("None"); the two passes are the unchanged
+unknown_set_temperature_publishes_nothing and known_set_temperature_is_converted_to_the_scale)
+
+== re-run after naming the duration field 2026-12-04 ==
+Run in a rust:latest container against the tree of commit af09d5f.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 383 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.33s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 384 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.32s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new test (cargo test --all, default features) ==
+test hass_mqtt::sensor::test::the_duration_attribute_is_named_for_keep_warm ... ok
+(the decoder test is renamed to keep_warm_duration_follows_the_temperature_field)
+
+== the new test against the tree without the fix ==
+The tree of commit af09d5f with the source and docs changes of that commit reverted and its test kept.
+$ cargo test --all -- the_duration_attribute_is_named_for_keep_warm
+test hass_mqtt::sensor::test::the_duration_attribute_is_named_for_keep_warm ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 382 filtered out
+(the attribute keep_warm_duration_minutes was absent: left Null, right 720)
