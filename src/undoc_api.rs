@@ -29,6 +29,9 @@ const HALF_DAY: Duration = Duration::from_secs(3600 * 12);
 const ONE_DAY: Duration = Duration::from_secs(86400);
 const ONE_WEEK: Duration = Duration::from_secs(86400 * 7);
 const FIFTEEN_MINS: Duration = Duration::from_secs(60 * 15);
+/// Gap before a failing Tap-to-Run refresh, including its account login, runs
+/// again; Purge Caches clears it. docs/FAQ.md states this value ("five minutes").
+const ONE_CLICK_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_LOGIN_BODY_BYTES: usize = 64 * 1024;
 
 /// Cap on the 2FA verification response we will buffer or quote back in an
@@ -1106,7 +1109,7 @@ fn one_click_cache_options() -> CacheGetOptions<'static> {
         key: "one-click-shortcuts",
         soft_ttl: ONE_DAY,
         hard_ttl: ONE_WEEK,
-        negative_ttl: Duration::from_secs(5 * 60),
+        negative_ttl: ONE_CLICK_RETRY_INTERVAL,
         allow_stale: true,
     }
 }
