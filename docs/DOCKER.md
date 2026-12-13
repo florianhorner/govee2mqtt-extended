@@ -47,8 +47,7 @@ TZ=America/Phoenix
 name: govee2mqtt
 services:
   govee2mqtt:
-    # For this fork, use: ghcr.io/florianhorner/govee2mqtt:latest
-    image: ghcr.io/wez/govee2mqtt:latest
+    image: ghcr.io/florianhorner/govee2mqtt:latest
     container_name: govee2mqtt
     restart: unless-stopped
     env_file:
@@ -60,7 +59,9 @@ services:
 #      - '/path/to/data:/data'
 ```
 
-4. Launch it:
+4. Launch it. If you already run the original bridge, stop it first and keep a copy
+   of its Compose file and `.env`. The two can't share a machine or an MQTT broker,
+   and this example uses the same container name as the original guide.
 
 ```console
 $ docker compose up -d

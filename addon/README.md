@@ -1,10 +1,6 @@
 # Govee2MQTT Bridge (Fork)
 
 > Fork of [wez/govee2mqtt](https://github.com/wez/govee2mqtt) with device fixes, crash hardening, and scene cycling.
-> Prefer upstream unless you need these specific changes.
->
-> **Use this fork if** you need H60B0 support, 2FA login, scene quick-cycle, or can't wait for upstream fixes.
-> When these changes land upstream, switch back — this fork is a staging ground, not a permanent alternative.
 
 Control your Govee lights, LED strips, humidifiers, and other smart devices
 directly from Home Assistant — including automations, dashboards, and
@@ -20,7 +16,7 @@ voice assistants.
 - **Undocumented API login** with 2FA support
 - **Security vulnerability patches**
 
-See the [full changelog](https://github.com/florianhorner/govee2mqtt-extended#what-this-fork-adds) for upstream status of each change.
+The [upstream tracker](https://github.com/florianhorner/govee2mqtt-extended/blob/main/ROADMAP.md#upstream-tracker) shows where some of these changes stand in the original project.
 
 ## What you'll need
 

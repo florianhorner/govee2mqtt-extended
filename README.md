@@ -24,15 +24,15 @@ Govee retired the server the bridge used for shortcuts, and [Tap-to-Run stopped 
 - A [supported Govee device](docs/SKUS.md). Bluetooth-only devices aren’t supported.
 - One MQTT broker for the bridge and Home Assistant’s MQTT integration. On Home Assistant OS, the [Mosquitto broker app](https://github.com/home-assistant/addons/blob/master/mosquitto/DOCS.md) is one option.
 - Govee credentials only where needed:
-  - **No sign-in:** Supported lights can dim without one after you [turn on LAN Control](https://app-h5.govee.com/user-manual/wlan-guide) for each light in the Govee Home app. Local control doesn’t guarantee an offline restart: if you use a Govee API key and the bridge can’t get your device list or use a saved copy, it can stop before it finds the device.
+  - **No sign-in:** Supported lights can dim without one after you [turn on LAN Control](https://app-h5.govee.com/user-manual/wlan-guide) for each light in the Govee Home app. Local control doesn’t guarantee an offline restart: with account sign-in, the bridge stops if it can’t get your device list. With only an API key, it can start from a recently saved list.
   - **Account email and password:** Needed for Tap-to-Run and room names.
   - **[Govee API key](https://developer.govee.com/reference/apply-you-govee-api-key):** Enables controls from Govee’s Platform API, such as light effects, music styles and segment colors. The fan and purifier cards need it for discovery. Humidifiers, heaters and kettles have no LAN Control, so they need it too.
 
 ## Getting started
 
-The guides show the original bridge by default. Use the repository or image below instead.
+Use the Govee2MQTT Extended repository or image below.
 
-- **[Home Assistant OS app](docs/ADDON.md):** Follow the guide for Advanced Mode and MQTT setup. Add `https://github.com/florianhorner/govee2mqtt-extended` as the app repository and install **Govee2MQTT Bridge (Fork)**.
+- **[Home Assistant OS app](docs/ADDON.md):** Follow the guide for MQTT setup. Add `https://github.com/florianhorner/govee2mqtt-extended` as the app repository and install **Govee2MQTT Bridge (Fork)**.
 - **[Docker (including Home Assistant Container)](docs/DOCKER.md):** Use `image: ghcr.io/florianhorner/govee2mqtt:latest`. Keep the guide’s host networking and set `GOVEE_MQTT_HOST` to a broker address the container can reach. The guide’s `mqtt` is an example, not a broker the Compose file starts.
 - [Configuration](docs/CONFIG.md) · [Check your model](docs/SKUS.md)
 
