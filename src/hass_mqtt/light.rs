@@ -2,7 +2,9 @@ use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::command_routes::{
     instantiate_route, LIGHT_COMMAND_ROUTE, LIGHT_SEGMENT_COMMAND_ROUTE,
 };
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::platform_api::DeviceType;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{
@@ -61,10 +63,17 @@ pub struct DeviceLight {
     light: LightConfig,
     device_id: String,
     state: StateHandle,
+    /// The scene lookup failed, so `effect_list` is not the device's real list
+    /// and this config must not replace the one already published.
+    pub(crate) effects_unavailable: bool,
 }
 
 #[async_trait]
 impl EntityInstance for DeviceLight {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("light", &self.light.base, &self.light)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.light.publish(state, client).await
     }
@@ -136,6 +145,15 @@ impl DeviceLight {
         state: &StateHandle,
         segment: Option<u32>,
     ) -> anyhow::Result<Self> {
+        Self::for_device_with_scene_fetch(device, state, segment, true).await
+    }
+
+    pub(crate) async fn for_device_with_scene_fetch(
+        device: &ServiceDevice,
+        state: &StateHandle,
+        segment: Option<u32>,
+        fetch_scenes: bool,
+    ) -> anyhow::Result<Self> {
         let quirk = device.resolve_quirk();
         let device_type = device.device_type();
 
@@ -167,6 +185,7 @@ impl DeviceLight {
             seg = segment.map(|n| format!("-{n}")).unwrap_or_default()
         );
 
+        let mut effects_unavailable = false;
         let effect_list = if segment.is_some() {
             vec![]
         } else {
@@ -177,11 +196,16 @@ impl DeviceLight {
             if disable_effects {
                 vec![]
             } else {
-                let mut scenes = match state.device_list_scenes(device).await {
-                    Ok(scenes) => scenes,
-                    Err(err) => {
-                        log::error!("Unable to list scenes for {device}: {err:#}");
-                        vec![]
+                let mut scenes = if !fetch_scenes {
+                    device.cached_scene_names()
+                } else {
+                    match state.device_list_scenes(device).await {
+                        Ok(scenes) => scenes,
+                        Err(err) => {
+                            log::error!("Unable to list scenes for {device}: {err:#}");
+                            effects_unavailable = true;
+                            vec![]
+                        }
                     }
                 };
 
@@ -275,6 +299,7 @@ impl DeviceLight {
             },
             device_id: device.id.to_string(),
             state: state.clone(),
+            effects_unavailable,
         })
     }
 }

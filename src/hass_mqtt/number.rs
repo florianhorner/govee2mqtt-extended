@@ -2,7 +2,10 @@ use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::command_routes::{
     instantiate_route, MUSIC_SENSITIVITY_COMMAND_ROUTE, NUMBER_COMMAND_ROUTE,
 };
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
+use crate::hass_mqtt::work_mode::ParsedWorkMode;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{
     availability_topic, topic_safe_id, topic_safe_string, HassClient, IdParameter,
@@ -71,12 +74,19 @@ impl WorkModeNumber {
         work_mode: JsonValue,
         range: Option<Range<i64>>,
     ) -> anyhow::Result<Self> {
+        let range = range.ok_or_else(|| anyhow!("work-mode number has no numeric bounds"))?;
+        anyhow::ensure!(range.start < range.end, "work-mode number has empty bounds");
+        anyhow::ensure!(
+            (range.start as f32) as i128 == i128::from(range.start)
+                && ((range.end - 1) as f32) as i128 == i128::from(range.end - 1),
+            "work-mode number bounds cannot be represented exactly"
+        );
         let id = topic_safe_id(device);
         let mode = topic_safe_string(mode_name);
         let mode_num = work_mode
             .as_i64()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "work-mode-was-not-int".to_string());
+            .ok_or_else(|| anyhow!("work-mode number has a non-integer mode"))?
+            .to_string();
         let command_topic = instantiate_route(
             NUMBER_COMMAND_ROUTE,
             &[("id", &id), ("mode_name", &mode), ("work_mode", &mode_num)],
@@ -101,11 +111,8 @@ impl WorkModeNumber {
                 command_topic,
                 state_topic: Some(state_topic),
                 payload_reset: None,
-                min: range.as_ref().map(|r| r.start as f32).or(Some(0.)),
-                max: range
-                    .as_ref()
-                    .map(|r| r.end.saturating_sub(1) as f32)
-                    .or(Some(255.)),
+                min: Some(range.start as f32),
+                max: Some((range.end - 1) as f32),
                 step: 1f32,
                 unit_of_measurement: None,
             },
@@ -119,6 +126,10 @@ impl WorkModeNumber {
 
 #[async_trait]
 impl EntityInstance for WorkModeNumber {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("number", &self.number.base, &self.number)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
     }
@@ -180,6 +191,28 @@ pub struct IdAndModeName {
     work_mode: String,
 }
 
+pub(crate) fn validate_work_mode_command(
+    device: &ServiceDevice,
+    mode_name: &str,
+    work_mode: i64,
+    value: i64,
+) -> anyhow::Result<()> {
+    let modes = ParsedWorkMode::with_device(device)?;
+    let mode = modes
+        .modes
+        .values()
+        .find(|mode| {
+            topic_safe_string(&mode.name) == mode_name && mode.value.as_i64() == Some(work_mode)
+        })
+        .ok_or_else(|| anyhow!("unknown work-mode command {mode_name}/{work_mode}"))?;
+    anyhow::ensure!(
+        mode.accepts_value(value),
+        "value {value} is not allowed for work mode {}",
+        mode.name
+    );
+    Ok(())
+}
+
 pub async fn mqtt_number_command(
     Payload(value): Payload<i64>,
     Params(IdAndModeName {
@@ -191,6 +224,10 @@ pub async fn mqtt_number_command(
 ) -> anyhow::Result<()> {
     log::info!("{mode_name} for {id}: {value}");
     let work_mode: i64 = work_mode.parse()?;
+    // Validate before resolving for control, which schedules a follow-up
+    // cloud poll; a refused value should not cost any API requests.
+    let device = state.resolve_device_read_only(&id).await?;
+    validate_work_mode_command(&device, &mode_name, work_mode, value)?;
     let device = state.resolve_device_for_control(&id).await?;
 
     state
@@ -288,6 +325,10 @@ impl MusicSensitivityNumber {
 
 #[async_trait]
 impl EntityInstance for MusicSensitivityNumber {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("number", &self.number.base, &self.number)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
     }
@@ -592,7 +633,7 @@ mod test {
             "Gentle".to_string(),
             "gentleMode",
             serde_json::json!(2),
-            None,
+            Some(1..4),
         )
         .expect("a well-formed work mode must build");
 
@@ -602,28 +643,126 @@ mod test {
         );
     }
 
-    /// A non-numeric work-mode value does not error: it substitutes the
-    /// literal sentinel `work-mode-was-not-int` for the `:work_mode`
-    /// segment. That sentinel is itself non-empty, so `instantiate_route`'s
-    /// empty-parameter guard does not (and should not) reject it.
     #[test]
-    fn work_mode_number_falls_back_to_a_sentinel_for_a_non_numeric_work_mode() {
+    fn work_mode_number_rejects_invalid_modes_and_bounds() {
         let device = test_device();
-        let id = topic_safe_id(&device);
+        for (mode, bounds) in [
+            (serde_json::json!("not-a-number"), Some(1..4)),
+            (serde_json::json!(1), None),
+            (serde_json::json!(1), Some(4..4)),
+            (serde_json::json!(1), Some(16_777_217..16_777_220)),
+            (serde_json::json!(1), Some((i64::MAX - 1)..i64::MAX)),
+        ] {
+            assert!(WorkModeNumber::new(
+                &device,
+                &empty_state(),
+                "Mode".to_string(),
+                "mode",
+                mode,
+                bounds,
+            )
+            .is_err());
+        }
+    }
 
-        let entity = WorkModeNumber::new(
-            &device,
-            &empty_state(),
-            "Weird".to_string(),
-            "weirdMode",
-            serde_json::json!("not-a-number"),
-            None,
+    fn work_mode_device(sku: &str) -> ServiceDevice {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            data: Vec<crate::platform_api::HttpDeviceInfo>,
+        }
+        let fixture = if sku == "H7124" {
+            include_str!("../../test-data/purifier-h7124.json")
+        } else {
+            include_str!("../../test-data/list_devices_issue4.json")
+        };
+        let info = serde_json::from_str::<Fixture>(fixture)
+            .unwrap()
+            .data
+            .into_iter()
+            .find(|device| device.sku == sku)
+            .unwrap();
+        let mut device = ServiceDevice::new(sku, DEVICE_ID);
+        device.http_device_info = Some(info);
+        device
+    }
+
+    #[test]
+    fn numeric_discovery_uses_real_work_mode_bounds() {
+        for (sku, name, min, max) in [
+            ("H7124", "gearMode", 1, 3),
+            ("H7111", "FanSpeed", 1, 8),
+            ("H7141", "Auto", 40, 70),
+        ] {
+            let device = work_mode_device(sku);
+            let modes = ParsedWorkMode::with_device(&device).unwrap();
+            let mode = modes.mode_by_name(name).unwrap();
+            let entity = WorkModeNumber::new(
+                &device,
+                &empty_state(),
+                mode.label().to_string(),
+                name,
+                mode.value.clone(),
+                mode.numeric_value_bounds(),
+            )
+            .unwrap();
+            let json = serde_json::to_value(entity.number).unwrap();
+            assert_eq!(json["min"], serde_json::json!(min as f32), "{sku}");
+            assert_eq!(json["max"], serde_json::json!(max as f32), "{sku}");
+            assert_eq!(
+                json["unique_id"],
+                format!(
+                    "gv2mqtt-{}-{}-number",
+                    topic_safe_id(&device),
+                    topic_safe_string(name)
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn number_commands_reject_invalid_values_and_forged_mode_pairs() {
+        let device = work_mode_device("H7124");
+        for value in [1, 2, 3] {
+            assert!(validate_work_mode_command(&device, "gearmode", 1, value).is_ok());
+        }
+        for value in [-1, 0, 4, 255] {
+            assert!(validate_work_mode_command(&device, "gearmode", 1, value).is_err());
+        }
+        assert!(validate_work_mode_command(&device, "sleep", 1, 1).is_err());
+        assert!(validate_work_mode_command(&device, "gearmode", 5, 0).is_err());
+        assert!(validate_work_mode_command(&device, "missing", 1, 1).is_err());
+        assert!(validate_work_mode_command(&device, "sleep", 5, 0).is_ok());
+        assert!(validate_work_mode_command(&device, "sleep", 5, 1).is_err());
+
+        // Heater preset buttons use this same route and retain all gears.
+        let heater = work_mode_device("H7131");
+        for value in [1, 2, 3] {
+            assert!(validate_work_mode_command(&heater, "gearmode", 1, value).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn number_handler_checks_values_before_attempting_delivery() {
+        let state = empty_state();
+        let device = work_mode_device("H7124");
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .http_device_info = device.http_device_info.clone();
+        let error = mqtt_number_command(
+            Payload(0),
+            Params(IdAndModeName {
+                id: DEVICE_ID.to_string(),
+                mode_name: "gearmode".to_string(),
+                work_mode: "1".to_string(),
+            }),
+            State(state),
         )
-        .expect("the non-integer fallback must still build a topic");
-
-        assert_eq!(
-            entity.number.command_topic.as_str(),
-            format!("gv2mqtt/number/{id}/command/weirdmode/work-mode-was-not-int")
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("value 0 is not allowed"),
+            "{error:#}"
         );
     }
 

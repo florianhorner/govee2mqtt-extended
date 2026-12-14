@@ -4,7 +4,9 @@ use crate::ble::{
 use crate::lan_api::{
     Client as LanClient, DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice,
 };
-use crate::platform_api::{DeviceCapability, DeviceType, GoveeApiClient, MusicModeSettings};
+use crate::platform_api::{
+    DeviceCapability, DeviceCapabilityKind, DeviceType, GoveeApiClient, MusicModeSettings,
+};
 use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
 use crate::service::hass::{topic_safe_id, HassClient};
@@ -21,6 +23,11 @@ use tokio::sync::{
     MappedMutexGuard, Mutex, MutexGuard, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore,
 };
 use tokio::time::{sleep, Duration};
+
+/// The Platform API can lag a command, so the first read waits this long.
+const POLL_AFTER_CONTROL_DELAY: Duration = Duration::from_secs(5);
+/// A second read for reported-state-only devices whose first read showed no change.
+const POLL_AFTER_CONTROL_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SceneCatalogCategory {
@@ -314,6 +321,13 @@ impl State {
             let device_state = device.device_state();
             log::info!("requesting update via Platform API {device} {device_state:?}");
             if let Some(info) = &device.http_device_info {
+                // Throttle attempts as well as successful observations. Otherwise
+                // an appliance's omitted IoT capabilities trigger a request on
+                // every periodic pass while the Platform API is failing. Failed
+                // attempts back off from 60 seconds up to the poll interval.
+                self.device_mut(&device.sku, &device.id)
+                    .await
+                    .note_platform_poll_attempt();
                 let http_state = client
                     .get_device_state(info)
                     .await
@@ -323,7 +337,7 @@ impl State {
                 {
                     let mut device = self.device_mut(&device.sku, &device.id).await;
                     device.set_http_device_state(http_state);
-                    device.set_last_polled();
+                    device.note_platform_poll_success();
                 }
                 self.notify_of_state_change(&device.id)
                     .await
@@ -681,11 +695,45 @@ impl State {
         // by the platform API isn't guaranteed to be
         // coherent with the command we just issued
         // right away :-/
-        sleep(Duration::from_secs(5)).await;
+        sleep(POLL_AFTER_CONTROL_DELAY).await;
 
         log::info!("Polling {device} to get latest state after control");
-        if let Err(err) = self.poll_platform_api(&device).await {
-            log::error!("Polling {device} failed: {err:#}");
+        // Re-read after the delay so a regular poll that landed meanwhile is
+        // not mistaken for this read's change.
+        let before = self
+            .device_by_id(&id)
+            .await
+            .as_ref()
+            .and_then(platform_state_snapshot);
+        match self.poll_platform_api(&device).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                log::error!("Polling {device} failed: {err:#}");
+                return;
+            }
+        }
+
+        // Fan and humidifier entities show only reported state, so a read that
+        // still predates the command would leave the old value showing until
+        // the next regular poll. Check once more if nothing changed.
+        let reported_state_only = matches!(
+            device.device_type(),
+            DeviceType::Fan
+                | DeviceType::AirPurifier
+                | DeviceType::Humidifier
+                | DeviceType::Dehumidifier
+        );
+        let unchanged = self
+            .device_by_id(&id)
+            .await
+            .is_some_and(|current| platform_state_snapshot(&current) == before);
+        if reported_state_only && unchanged {
+            sleep(POLL_AFTER_CONTROL_RETRY_DELAY).await;
+            log::info!("Polling {device} again; the first read showed no change");
+            if let Err(err) = self.poll_platform_api(&device).await {
+                log::error!("Polling {device} failed: {err:#}");
+            }
         }
     }
 
@@ -805,46 +853,51 @@ impl State {
         }
 
         // No platform names available — fall back to the undocumented catalog wholesale
-        // (preserves its real category groupings, icons, and hints).
-        if let Ok(categories) = GoveeUndocumentedApi::get_scenes_for_device(&device.sku).await {
-            let mut result = vec![];
-            for cat in categories {
-                let mut scenes = vec![];
-                for scene in cat.scenes {
-                    // Same validity filter as device_list_scenes():
-                    // include only if at least one LightEffectEntry has scene_code != 0
-                    let valid = scene
-                        .light_effects
-                        .iter()
-                        .any(|effect| effect.scene_code != 0);
-                    if valid {
-                        scenes.push(SceneCatalogEntry {
-                            name: scene.scene_name,
-                            icon_urls: scene.icon_urls,
-                            hint: if scene.scenes_hint.is_empty() {
-                                None
-                            } else {
-                                Some(scene.scenes_hint)
-                            },
-                        });
-                    }
-                }
-                if !scenes.is_empty() {
-                    result.push(SceneCatalogCategory {
-                        name: cat.category_name,
-                        scenes,
+        // (preserves its real category groupings, icons, and hints). A failed lookup
+        // is an error, not an empty catalog: an empty list would remove a published
+        // scene select and empty the nightlight's effects. A device without a scene
+        // or mode capability has nothing to lose, and an error would keep its list
+        // incomplete for good.
+        let categories = match GoveeUndocumentedApi::get_scenes_for_device(&device.sku).await {
+            Ok(categories) => categories,
+            Err(err) if !device.may_have_scenes() => {
+                log::debug!("No fallback scenes for {device}: {err:#}");
+                vec![]
+            }
+            Err(err) => return Err(err.context("fallback scene lookup")),
+        };
+        let mut result = vec![];
+        for cat in categories {
+            let mut scenes = vec![];
+            for scene in cat.scenes {
+                // Same validity filter as device_list_scenes():
+                // include only if at least one LightEffectEntry has scene_code != 0
+                let valid = scene
+                    .light_effects
+                    .iter()
+                    .any(|effect| effect.scene_code != 0);
+                if valid {
+                    scenes.push(SceneCatalogEntry {
+                        name: scene.scene_name,
+                        icon_urls: scene.icon_urls,
+                        hint: if scene.scenes_hint.is_empty() {
+                            None
+                        } else {
+                            Some(scene.scenes_hint)
+                        },
                     });
                 }
             }
-            return Ok(SceneCatalogCache {
-                platform_signature,
-                categories: result,
-            });
+            if !scenes.is_empty() {
+                result.push(SceneCatalogCategory {
+                    name: cat.category_name,
+                    scenes,
+                });
+            }
         }
-
         Ok(SceneCatalogCache {
             platform_signature,
-            categories: vec![],
+            categories: result,
         })
     }
 
@@ -1075,11 +1128,177 @@ fn enrich_scene_names(
         .collect()
 }
 
+/// The controllable part of the cached Platform state. Sensor readings such as
+/// air quality or filter life drift between polls, so including them would make
+/// a read that still predates a command look like a change.
+fn platform_state_snapshot(device: &Device) -> Option<serde_json::Value> {
+    let state = device.http_device_state.as_ref()?;
+    let controls: Vec<_> = state
+        .capabilities
+        .iter()
+        .filter(|cap| {
+            !matches!(
+                cap.kind,
+                DeviceCapabilityKind::Property
+                    | DeviceCapabilityKind::Event
+                    | DeviceCapabilityKind::Online
+            )
+        })
+        .collect();
+    serde_json::to_value(controls).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform_api::test::SceneCatalogFixture;
-    use crate::platform_api::{DeviceCapabilityKind, GoveeApiClient, HttpDeviceInfo};
+    use crate::platform_api::{GoveeApiClient, HttpDeviceInfo};
+
+    #[test]
+    fn sensor_drift_does_not_count_as_a_state_change_after_control() {
+        use crate::platform_api::{DeviceCapabilityState, HttpDeviceState};
+        let with = |mode: u32, air_quality: u32| {
+            let mut device = Device::new("H7124", "AA:BB:CC:DD:EE:FF:00:11");
+            device.set_http_device_state(HttpDeviceState {
+                sku: device.sku.clone(),
+                device: device.id.clone(),
+                capabilities: vec![
+                    DeviceCapabilityState {
+                        kind: DeviceCapabilityKind::WorkMode,
+                        instance: "workMode".to_string(),
+                        state: serde_json::json!({"value": {"workMode": 1, "modeValue": mode}}),
+                    },
+                    DeviceCapabilityState {
+                        kind: DeviceCapabilityKind::Property,
+                        instance: "airQuality".to_string(),
+                        state: serde_json::json!({"value": air_quality}),
+                    },
+                ],
+            });
+            platform_state_snapshot(&device)
+        };
+
+        assert_eq!(with(1, 10), with(1, 42), "a sensor reading moved");
+        assert_ne!(with(1, 10), with(2, 10), "the controlled work mode changed");
+    }
+
+    #[tokio::test]
+    async fn failed_platform_poll_records_attempt_without_refreshing_observation() {
+        // This local server has no state route, so the real request fails with
+        // HTTP 404 instead of reaching a vendor service.
+        let (base_url, _) = crate::platform_api::test::capture_server();
+        let state = Arc::new(State::new());
+        state
+            .set_platform_client(GoveeApiClient::new_for_test("test-key", base_url))
+            .await;
+        let info = http_device_info("failed-state-poll", "lightScene");
+        let observed = chrono::Utc::now() - chrono::Duration::seconds(901);
+        let snapshot = {
+            let mut device = state.device_mut(&info.sku, &info.device).await;
+            device.set_http_device_info(info.clone());
+            device.set_http_device_state(crate::platform_api::HttpDeviceState {
+                sku: info.sku.clone(),
+                device: info.device.clone(),
+                capabilities: vec![],
+            });
+            device.last_http_device_state_update = Some(observed);
+            device.last_polled = Some(observed);
+            device.clone()
+        };
+        let before = chrono::Utc::now();
+        assert!(state.poll_platform_api(&snapshot).await.is_err());
+        let after = state.device_by_id(&info.device).await.unwrap();
+        // A failure keeps the last successful poll time and schedules a
+        // short retry instead of waiting a full poll interval.
+        assert_eq!(after.last_polled, Some(observed));
+        assert_eq!(after.platform_poll_failures, 1);
+        let retry = chrono::Duration::seconds(60);
+        assert!(after
+            .platform_poll_retry_at
+            .is_some_and(|at| at >= before + retry && at <= chrono::Utc::now() + retry));
+        assert_eq!(after.last_http_device_state_update, Some(observed));
+        assert_eq!(after.http_device_state.unwrap().capabilities.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn successful_platform_poll_refreshes_observation_after_recording_attempt() {
+        use axum::{routing::post, Json, Router};
+        let info = http_device_info("successful-state-poll", "lightScene");
+        let response = serde_json::json!({
+            "requestId": "test", "code": 200, "msg": "success",
+            "payload": {
+                "sku": info.sku, "device": info.device,
+                "capabilities": [{
+                    "type": "devices.capabilities.on_off",
+                    "instance": "powerSwitch", "state": {"value": 1}
+                }]
+            }
+        });
+        let app = Router::new().route(
+            "/router/api/v1/device/state",
+            post(move || async move { Json(response) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let state = Arc::new(State::new());
+        state
+            .set_platform_client(GoveeApiClient::new_for_test(
+                "test-key",
+                format!("http://{address}"),
+            ))
+            .await;
+        let snapshot = {
+            let mut device = state.device_mut(&info.sku, &info.device).await;
+            device.set_http_device_info(info.clone());
+            device.clone()
+        };
+        let before = chrono::Utc::now();
+        let result = state.poll_platform_api(&snapshot).await;
+        server.abort();
+        assert!(result.unwrap());
+        let after = state.device_by_id(&info.device).await.unwrap();
+        assert!(after.last_polled.is_some_and(|last| last >= before));
+        assert_eq!(after.platform_poll_failures, 0);
+        assert_eq!(after.platform_poll_retry_at, None);
+        assert!(after
+            .last_http_device_state_update
+            .is_some_and(|last| last >= before));
+        assert!(after.compute_http_device_state().unwrap().on);
+    }
+
+    #[tokio::test]
+    async fn skipped_platform_polls_do_not_record_attempts() {
+        let (base_url, _) = crate::platform_api::test::capture_server();
+        for reason in ["no-client", "no-metadata", "unsupported-type"] {
+            let state = Arc::new(State::new());
+            if reason != "no-client" {
+                state
+                    .set_platform_client(GoveeApiClient::new_for_test("test-key", base_url.clone()))
+                    .await;
+            }
+            let info = http_device_info(reason, "lightScene");
+            let snapshot = {
+                let mut device = state.device_mut(&info.sku, &info.device).await;
+                if reason != "no-metadata" {
+                    device.set_http_device_info(info.clone());
+                }
+                if reason == "unsupported-type" {
+                    device.http_device_info.as_mut().unwrap().device_type =
+                        DeviceType::Other("test".to_string());
+                }
+                device.clone()
+            };
+            assert!(
+                !state.poll_platform_api(&snapshot).await.unwrap(),
+                "{reason}"
+            );
+            let after = state.device_by_id(&info.device).await.unwrap();
+            assert_eq!(after.last_polled, None, "{reason}");
+            assert_eq!(after.platform_poll_retry_at, None, "{reason}");
+            assert_eq!(after.last_http_device_state_update, None, "{reason}");
+        }
+    }
 
     fn test_scene_catalog_cache(
         platform_signature: Option<String>,

@@ -167,10 +167,20 @@ impl GoveeApiClient {
     }
 
     pub async fn get_devices(&self) -> anyhow::Result<Vec<HttpDeviceInfo>> {
+        Ok(self.get_device_list().await?.devices)
+    }
+
+    /// The device list with the time Govee sent it. A cached or stale copy
+    /// keeps the time of the fetch that produced it.
+    pub async fn get_device_list(&self) -> anyhow::Result<DeviceListFetch> {
+        or_legacy_device_list(self.fetch_device_list().await, &crate::cache::CACHE.load())
+    }
+
+    async fn fetch_device_list(&self) -> anyhow::Result<DeviceListFetch> {
         cache_get(
             CacheGetOptions {
                 topic: "http-api",
-                key: "device-list",
+                key: "device-list-fetch",
                 soft_ttl: Duration::from_secs(900),
                 hard_ttl: ONE_WEEK,
                 negative_ttl: Duration::from_secs(60),
@@ -179,7 +189,13 @@ impl GoveeApiClient {
             async {
                 let url = self.endpoint("/router/api/v1/user/devices");
                 let resp: GetDevicesResponse = self.get_request_with_json_response(url).await?;
-                Ok(CacheComputeResult::Value(resp.data))
+                let fetched_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis() as u64;
+                Ok(CacheComputeResult::Value(DeviceListFetch {
+                    fetched_at_ms,
+                    devices: resp.data,
+                }))
             },
         )
         .await
@@ -767,6 +783,46 @@ pub struct DeviceCapabilityState {
     pub state: JsonValue,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceListFetch {
+    /// When Govee sent this list, in milliseconds since the Unix epoch.
+    pub fetched_at_ms: u64,
+    pub devices: Vec<HttpDeviceInfo>,
+}
+
+/// Versions before the fetch time cached the device list under another key.
+/// An add-on updated while Govee's API fails has nothing under the new key
+/// yet, so it serves that list, as fetched before any later one.
+fn or_legacy_device_list(
+    fetched: anyhow::Result<DeviceListFetch>,
+    cache: &sqlite_cache::Cache,
+) -> anyhow::Result<DeviceListFetch> {
+    match fetched {
+        Ok(list) => Ok(list),
+        Err(err) => match legacy_device_list(cache) {
+            Some(list) => {
+                log::warn!("{err:#}, will use the device list an earlier version cached");
+                Ok(list)
+            }
+            None => Err(err),
+        },
+    }
+}
+
+/// Fetch time given to a device list an earlier version cached, which has
+/// none. It is older than any real fetch, and discovery never counts it as a
+/// device list that leaves a control out.
+pub const LEGACY_DEVICE_LIST_FETCHED_AT_MS: u64 = 0;
+
+fn legacy_device_list(cache: &sqlite_cache::Cache) -> Option<DeviceListFetch> {
+    let devices: Vec<HttpDeviceInfo> =
+        crate::cache::read_cached_value(cache, "http-api", "device-list")?;
+    Some(DeviceListFetch {
+        fetched_at_ms: LEGACY_DEVICE_LIST_FETCHED_AT_MS,
+        devices,
+    })
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 struct GetDevicesResponse {
@@ -1320,6 +1376,106 @@ impl GoveeApiClient {
 pub(crate) mod test {
     use super::*;
     use serde::Deserialize;
+
+    #[tokio::test]
+    async fn a_cached_device_list_keeps_the_time_govee_sent_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let received = requests.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                received.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"code":200,"message":"success","data":[]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let client = GoveeApiClient::new_for_test("key", url);
+        let first = client.get_device_list().await.unwrap();
+        let replay = client.get_device_list().await.unwrap();
+        server.abort();
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "the second read is cached"
+        );
+        assert_eq!(
+            replay.fetched_at_ms, first.fetched_at_ms,
+            "a cached copy is not a new device list"
+        );
+    }
+
+    fn fresh_cache() -> sqlite_cache::Cache {
+        let connection = sqlite_cache::rusqlite::Connection::open_in_memory()
+            .expect("open in-memory SQLite connection");
+        sqlite_cache::Cache::new(
+            sqlite_cache::CacheConfig {
+                flush_gc_ratio: 1024,
+                flush_interval: Duration::from_secs(900),
+                max_ttl: None,
+            },
+            connection,
+        )
+        .expect("create in-memory cache")
+    }
+
+    #[tokio::test]
+    async fn an_update_during_an_outage_serves_the_earlier_cached_list() {
+        let cache = fresh_cache();
+        assert!(
+            or_legacy_device_list(Err(anyhow::anyhow!("outage")), &cache).is_err(),
+            "nothing cached, so the error stands"
+        );
+
+        let devices: Vec<HttpDeviceInfo> = serde_json::from_value(
+            serde_json::from_str::<JsonValue>(include_str!("../test-data/purifier-h7124.json"))
+                .unwrap()["data"]
+                .clone(),
+        )
+        .unwrap();
+        // An earlier version cached this list, and its soft TTL has passed.
+        crate::cache::cache_get_inner(
+            &cache,
+            CacheGetOptions {
+                topic: "http-api",
+                key: "device-list",
+                soft_ttl: Duration::from_secs(900),
+                hard_ttl: ONE_WEEK,
+                negative_ttl: Duration::from_secs(60),
+                allow_stale: true,
+            },
+            async { Ok(CacheComputeResult::WithTtl(devices.clone(), Duration::ZERO)) },
+        )
+        .await
+        .unwrap();
+
+        let list = or_legacy_device_list(Err(anyhow::anyhow!("outage")), &cache)
+            .expect("the earlier list");
+        assert_eq!(list.fetched_at_ms, 0, "older than any new fetch");
+        assert_eq!(list.devices.len(), devices.len());
+
+        let fresh = DeviceListFetch {
+            fetched_at_ms: 5,
+            devices: vec![],
+        };
+        assert_eq!(
+            or_legacy_device_list(Ok(fresh), &cache)
+                .unwrap()
+                .fetched_at_ms,
+            5,
+            "a successful fetch wins over the earlier list"
+        );
+    }
 
     #[derive(Debug, Deserialize)]
     #[allow(dead_code)]
@@ -1880,6 +2036,17 @@ pub(crate) mod test {
                 })
                 .await;
             assert!(result.is_err(), "seed a cached upstream failure");
+        }
+
+        pub(crate) async fn fail_undoc_lookup(&self) {
+            let key = format!("scenes-{}", self.info.sku);
+            crate::cache::invalidate_key("undoc-api", &key).expect("replace fixture key");
+            let result = cache_get::<Vec<crate::undoc_api::LightEffectCategory>, _>(
+                Self::options("undoc-api", &key),
+                async { anyhow::bail!("scene catalog fixture fallback failure") },
+            )
+            .await;
+            assert!(result.is_err(), "seed a cached fallback failure");
         }
     }
 
