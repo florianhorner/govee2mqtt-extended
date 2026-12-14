@@ -136,3 +136,51 @@ $ cargo test --all -- the_duration_attribute_is_named_for_keep_warm
 test hass_mqtt::sensor::test::the_duration_attribute_is_named_for_keep_warm ... FAILED
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 382 filtered out
 (the attribute keep_warm_duration_minutes was absent: left Null, right 720)
+
+== re-run after merging main and showing Keep Warm 2026-12-14 ==
+Main merged into the branch (one conflict, in the sensor.rs test module; both sets of tests kept).
+Run in a rust:latest container against the tree of commit 7b02e35.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 495 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.54s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 496 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.54s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test ble::test::rice_cooker::keep_warm_is_program_0_in_phase_8 ... ok
+test hass_mqtt::sensor::test::keep_warm_is_named_not_standby ... ok
+test hass_mqtt::sensor::test::program_end_to_keep_warm_to_standby ... ok
+test service::iot::test::rice_cooker_keep_warm_push_sets_phase_8_in_either_order ... ok
+
+== the sensor tests against the tree without the change ==
+The tree of commit 7b02e35 with the Program sensor's state line put back to
+rice_cooker_program_name and the tests kept.
+$ cargo test --all -- keep_warm program_end_to_keep_warm
+test hass_mqtt::sensor::test::program_end_to_keep_warm_to_standby ... FAILED
+test hass_mqtt::sensor::test::keep_warm_is_named_not_standby ... FAILED
+test result: FAILED. 4 passed; 2 failed; 0 ignored; 0 measured; 489 filtered out
+(both: left Some("Standby"), right Some("Keep Warm"); the four passes are the
+decoder and push tests, which do not go through the sensor, and the existing
+keep-warm duration tests)
