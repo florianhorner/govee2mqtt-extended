@@ -635,9 +635,10 @@ struct RiceCookerProgramReport {
 }
 
 fn rice_cooker_program_report(device: &ServiceDevice) -> RiceCookerProgramReport {
+    // Keep Warm is program 0 in phase 8, so the name depends on the phase too.
     let state = device
         .rice_cooker_program
-        .map(crate::ble::rice_cooker_program_name);
+        .map(|program| crate::ble::rice_cooker_state_name(program, device.rice_cooker_phase));
 
     // The attribute block is all-null until something is reported; publishing
     // that would blank the attributes Home Assistant already holds.
@@ -676,7 +677,8 @@ fn rice_cooker_program_report(device: &ServiceDevice) -> RiceCookerProgramReport
 /// The rice cooker's active program, decoded from the `AA 05 00` /
 /// `AA 19` report frames on the account IoT topic (see the rice
 /// cooker codecs in ble.rs for the capture evidence). The state is the
-/// program's name; an id with no known name reads `Program <id>`. The
+/// program's name, or `Keep Warm` for program 0 in phase 8; an id with no
+/// known name reads `Program <id>`. The
 /// keep-warm duration and delayed finish ride along as attributes, together
 /// with the raw parameter block so protocol work can continue from live
 /// state.
@@ -1184,6 +1186,36 @@ mod test {
         let report = rice_cooker_program_report(&cooker());
         assert_eq!(report.state, None);
         assert_eq!(report.attributes, None);
+    }
+
+    /// Keep Warm arrives as program 0 with phase 8. It is a real state the cooker
+    /// is in, so the Program sensor names it instead of reading Standby.
+    #[test]
+    fn keep_warm_is_named_not_standby() {
+        let mut device = cooker();
+        device.set_rice_cooker_program_phase(0, 8);
+        let report = rice_cooker_program_report(&device);
+        assert_eq!(report.state.as_deref(), Some("Keep Warm"));
+        let attributes = report.attributes.expect("attributes with a known program");
+        assert_eq!(attributes["program"], 0);
+        assert_eq!(attributes["phase"], 8);
+    }
+
+    /// Steam finishes into Keep Warm, and cancelling it returns to Standby.
+    #[test]
+    fn program_end_to_keep_warm_to_standby() {
+        let mut device = cooker();
+        let states = [
+            ((3, 1), "Steam"),
+            ((3, 8), "Steam"),
+            ((0, 8), "Keep Warm"),
+            ((0, 0), "Standby"),
+        ];
+        for ((program, phase), expected) in states {
+            device.set_rice_cooker_program_phase(program, phase);
+            let report = rice_cooker_program_report(&device);
+            assert_eq!(report.state.as_deref(), Some(expected), "{program}/{phase}");
+        }
     }
 
     #[test]

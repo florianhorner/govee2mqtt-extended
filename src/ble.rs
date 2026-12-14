@@ -586,8 +586,9 @@ impl NotifyRiceCookerActiveProgram {
 /// exist in the kettle dialect, where `aa 19` byte 2 is a heating
 /// state instead — the cooker evidently repurposed the family).
 /// `<phase>` was `2` while program 1 ran and `1` for programs 3/4;
-/// its meaning is unconfirmed, so it is surfaced only as a raw
-/// diagnostic attribute.
+/// its meaning is unconfirmed apart from phase 8 with program 0, which is
+/// Keep Warm (see [`rice_cooker_state_name`]). The phase is also
+/// surfaced as a raw diagnostic attribute.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NotifyRiceCookerProgramPhase {
     pub program: u8,
@@ -722,7 +723,7 @@ impl NotifyRiceCookerProgramParams {
 ///
 /// Keep Warm is deliberately absent: it is not a program. It appears as
 /// program 0 with phase 8, which is why phase 8 also shows up in the
-/// tail of a finished Steam run.
+/// tail of a finished Steam run. [`rice_cooker_state_name`] names it.
 pub fn rice_cooker_program_name(program: u8) -> String {
     match program {
         0 => "Standby".to_string(),
@@ -732,6 +733,22 @@ pub fn rice_cooker_program_name(program: u8) -> String {
         4 => "Slow Cook".to_string(),
         5 => "DIY".to_string(),
         n => format!("Program {n}"),
+    }
+}
+
+/// The `AA 19` phase byte the cooker reports with program 0 while it
+/// keeps food warm.
+pub const RICE_COOKER_KEEP_WARM_PHASE: u8 = 8;
+
+/// What the cooker is doing, for display: the program name, except that
+/// program 0 in the keep-warm phase reads `Keep Warm` instead of
+/// `Standby`. Any other phase leaves the program name alone, and so does
+/// a phase that has not been reported yet.
+pub fn rice_cooker_state_name(program: u8, phase: Option<u8>) -> String {
+    if program == 0 && phase == Some(RICE_COOKER_KEEP_WARM_PHASE) {
+        "Keep Warm".to_string()
+    } else {
+        rice_cooker_program_name(program)
     }
 }
 
@@ -1275,6 +1292,20 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
                 ["Standby", "Rice", "Saute", "Steam", "Slow Cook", "DIY"]
             );
             assert_eq!(rice_cooker_program_name(9), "Program 9");
+        }
+
+        /// Keep Warm arrives as program 0 with phase 8, and only that
+        /// pairing: program 0 in any other phase stays Standby, and a
+        /// program that reports phase 8 keeps its own name.
+        #[test]
+        fn keep_warm_is_program_0_in_phase_8() {
+            assert_eq!(rice_cooker_state_name(0, Some(8)), "Keep Warm");
+            assert_eq!(rice_cooker_state_name(0, Some(0)), "Standby");
+            assert_eq!(rice_cooker_state_name(0, Some(1)), "Standby");
+            assert_eq!(rice_cooker_state_name(0, None), "Standby");
+            assert_eq!(rice_cooker_state_name(3, Some(8)), "Steam");
+            assert_eq!(rice_cooker_state_name(3, Some(1)), "Steam");
+            assert_eq!(rice_cooker_state_name(9, None), "Program 9");
         }
     }
 }

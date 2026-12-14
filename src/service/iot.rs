@@ -774,4 +774,45 @@ mod test {
         // report, exactly as the device itself keeps sending it.
         assert!(device.rice_cooker_params.is_some());
     }
+
+    /// Keep Warm is program 0 with phase 8. These push payloads are not
+    /// verbatim captures: each frame is the idle frame of the 07:09:35
+    /// capture with the phase byte set to 8 and the XOR checksum recomputed.
+    /// Whichever order the two frames arrive in, after a program has run the
+    /// device must end up on program 0, phase 8.
+    #[test]
+    fn rice_cooker_keep_warm_push_sets_phase_8_in_either_order() {
+        const PHASE_8: &str = "qhkACAAAAAAAAAAAAAAAAAAAALs=";
+        const PROGRAM_0: &str = "qgUAAAAAAAAAAAAAAAAAAAAAAK8=";
+
+        for frames in [[PHASE_8, PROGRAM_0], [PROGRAM_0, PHASE_8]] {
+            let mut device = Device::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+            let running: Packet = serde_json::from_str(H7180_PROGRAM_3_MULTISYNC).unwrap();
+            merge_iot_packet(&mut device, "H7180", &running);
+            assert_eq!(device.rice_cooker_program, Some(3));
+
+            let keep_warm = format!(
+                r#"{{
+                "proType": 2,
+                "sku": "H7180",
+                "device": "16:03:AA:BB:CC:DD:EE:FF",
+                "softVersion": "1.00.23",
+                "wifiSoftVersion": "1.00.23",
+                "cmd": "multiSync",
+                "type": 0,
+                "transaction": "u_2",
+                "pactType": 2,
+                "pactCode": 1,
+                "state": {{"result": 1}},
+                "op": {{"command": ["{}", "{}"]}}
+            }}"#,
+                frames[0], frames[1]
+            );
+            let packet: Packet = serde_json::from_str(&keep_warm).unwrap();
+            merge_iot_packet(&mut device, "H7180", &packet);
+
+            assert_eq!(device.rice_cooker_program, Some(0), "{frames:?}");
+            assert_eq!(device.rice_cooker_phase, Some(8), "{frames:?}");
+        }
+    }
 }
