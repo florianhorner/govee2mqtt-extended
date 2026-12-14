@@ -718,6 +718,10 @@ impl RiceCookerProgramSensor {
 
 #[async_trait]
 impl EntityInstance for RiceCookerProgramSensor {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("sensor", &self.sensor.base, &self.sensor)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
     }
@@ -821,6 +825,10 @@ impl RiceCookerSetTemperatureSensor {
 
 #[async_trait]
 impl EntityInstance for RiceCookerSetTemperatureSensor {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("sensor", &self.sensor.base, &self.sensor)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.sensor.publish(state, client).await
     }
