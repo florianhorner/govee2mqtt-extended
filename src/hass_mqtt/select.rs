@@ -2,7 +2,9 @@ use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::command_routes::{
     instantiate_route, SET_MODE_SCENE_ROUTE, SET_WORK_MODE_ROUTE,
 };
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, topic_safe_id, HassClient, IdParameter};
@@ -70,6 +72,10 @@ impl WorkModeSelect {
 
 #[async_trait::async_trait]
 impl EntityInstance for WorkModeSelect {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("select", &self.select.base, &self.select)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.select.publish(state, client).await
     }
@@ -117,7 +123,19 @@ pub struct SceneModeSelect {
 
 impl SceneModeSelect {
     pub async fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Option<Self>> {
-        let scenes = state.device_list_scenes(device).await?;
+        Self::with_scene_fetch(device, state, true).await
+    }
+
+    pub(crate) async fn with_scene_fetch(
+        device: &ServiceDevice,
+        state: &StateHandle,
+        fetch_scenes: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let scenes = if fetch_scenes {
+            state.device_list_scenes(device).await?
+        } else {
+            device.cached_scene_names()
+        };
         if scenes.is_empty() {
             return Ok(None);
         }
@@ -152,6 +170,10 @@ impl SceneModeSelect {
 
 #[async_trait::async_trait]
 impl EntityInstance for SceneModeSelect {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("select", &self.select.base, &self.select)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.select.publish(state, client).await
     }
