@@ -1,6 +1,6 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::command_routes::{instantiate_route, SET_TEMPERATURE_ROUTE};
-use crate::hass_mqtt::instance::EntityInstance;
+use crate::hass_mqtt::instance::{discovery_config, DiscoveryConfig, EntityInstance};
 use crate::hass_mqtt::number::NumberConfig;
 use crate::platform_api::{DeviceCapability, DeviceParameters};
 use crate::service::device::Device as ServiceDevice;
@@ -129,6 +129,10 @@ impl TargetTemperatureEntity {
 
 #[async_trait::async_trait]
 impl EntityInstance for TargetTemperatureEntity {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("number", &self.number.base, &self.number)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
     }

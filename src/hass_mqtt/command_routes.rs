@@ -10,6 +10,8 @@
 //! `format!` strings, and route-backed discovery fields use `CommandTopic` so
 //! arbitrary command strings cannot be advertised accidentally.
 
+use crate::temperature::TemperatureScale;
+
 /// MQTT topic pattern with `:param` path segments, as `mosquitto-rs` matches them.
 macro_rules! command_routes {
     ($($name:ident = $pattern:literal;)*) => {
@@ -107,6 +109,45 @@ pub fn device_id_segment(topic: &str) -> Option<&str> {
         .iter()
         .find_map(|route| param_from_topic(topic, route, "id"))
         .filter(|id| !id.is_empty())
+}
+
+/// Normalize aliases only on routes whose controls must be advertised by
+/// current discovery. Advanced commands such as music palettes remain separate.
+pub fn canonical_entity_command_topic(topic: &str, canonical_id: &str) -> Option<String> {
+    let routes = [
+        LIGHT_COMMAND_ROUTE,
+        LIGHT_SEGMENT_COMMAND_ROUTE,
+        SWITCH_COMMAND_ROUTE,
+        NUMBER_COMMAND_ROUTE,
+        HUMIDIFIER_SET_MODE_ROUTE,
+        SET_WORK_MODE_ROUTE,
+        MUSIC_SENSITIVITY_COMMAND_ROUTE,
+        MUSIC_SENSITIVITY_CLEAR_ROUTE,
+        HUMIDIFIER_SET_TARGET_ROUTE,
+        SET_TEMPERATURE_ROUTE,
+        SET_MODE_SCENE_ROUTE,
+        SCENE_NEXT_ROUTE,
+        SCENE_PREV_ROUTE,
+        FAN_SET_PERCENTAGE_ROUTE,
+        FAN_COMMAND_ROUTE,
+    ];
+    routes.iter().find_map(|route| {
+        param_from_topic(topic, route, "id")?;
+        Some(
+            topic
+                .split('/')
+                .zip(route.split('/'))
+                .map(|(value, pattern)| match pattern {
+                    ":id" => canonical_id,
+                    // The set-temperature handler converts either scale, so
+                    // the unit a caller names is not part of the control.
+                    ":units" if value.parse::<TemperatureScale>().is_ok() => ":units",
+                    _ => value,
+                })
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    })
 }
 
 fn param_from_topic<'a>(topic: &'a str, route: &str, param: &str) -> Option<&'a str> {
@@ -590,5 +631,65 @@ mod test {
             PURGE_CACHES_ROUTE
         );
         Ok(())
+    }
+
+    /// A new route must be either checked against advertised controls or
+    /// listed here on purpose; otherwise it would skip the gate silently.
+    #[test]
+    fn every_device_route_is_gated_or_explicitly_exempt() {
+        const EXEMPT: &[&str] = &[REQUEST_PLATFORM_DATA_ROUTE, SET_MUSIC_PALETTE_ROUTE];
+        for route in REGISTERED_COMMAND_ROUTES {
+            if !route.split('/').any(|segment| segment == ":id") {
+                continue;
+            }
+            let topic = route
+                .split('/')
+                .map(|segment| match segment {
+                    ":units" => "C",
+                    s if s.starts_with(':') => "x",
+                    s => s,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let gated = canonical_entity_command_topic(&topic, "dev").is_some();
+            assert!(
+                gated != EXEMPT.contains(route),
+                "{route} must be gated or exempt, not both or neither"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_entity_topic_rewrites_only_matching_routes() {
+        assert_eq!(
+            canonical_entity_command_topic("gv2mqtt/fan/AA_BB/command", "aabb").as_deref(),
+            Some("gv2mqtt/fan/aabb/command")
+        );
+        // Extra or missing segments and unlisted routes do not match.
+        assert_eq!(
+            canonical_entity_command_topic("gv2mqtt/fan/AA_BB/command/extra", "aabb"),
+            None
+        );
+        assert_eq!(
+            canonical_entity_command_topic("gv2mqtt/fan/command", "aabb"),
+            None
+        );
+        assert_eq!(
+            canonical_entity_command_topic("gv2mqtt/AA_BB/set-music-palette", "aabb"),
+            None
+        );
+    }
+
+    #[test]
+    fn set_temperature_matches_either_scale_but_not_an_unknown_unit() {
+        let canon = |units: &str| {
+            canonical_entity_command_topic(
+                &format!("gv2mqtt/AA_BB/set-temperature/targetTemperature/{units}"),
+                "aabb",
+            )
+        };
+        assert_eq!(canon("°C"), canon("F"));
+        assert_eq!(canon("°F"), canon("celsius"));
+        assert_ne!(canon("kelvin"), canon("°C"));
     }
 }
