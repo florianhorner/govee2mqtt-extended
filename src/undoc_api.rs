@@ -4170,8 +4170,13 @@ mod test {
                     .starts_with("<redacted: name "));
                 placeholder_of_room.insert(before["groupId"].to_string(), placeholder);
             }
+            let distinct_placeholders = placeholder_of_room
+                .values()
+                .copied()
+                .collect::<std::collections::HashSet<&str>>()
+                .len();
             assert_eq!(
-                placeholder_of_room.len(),
+                distinct_placeholders,
                 raw["groups"].as_array().unwrap().len(),
                 "{file}: two rooms share a placeholder"
             );
