@@ -224,3 +224,51 @@ stderr:
 Names, rooms, ids and network details are blanked. Fields this tool does not know pass through unchanged, so read the output before posting it.
 Error: Please specify the govee account email either via the --govee-email parameter or by setting $GOVEE_EMAIL
 (the warning is printed first, on stderr, and stdout stays empty)
+
+== re-run after requiring a devices array 2026-12-14 ==
+Run in a rust:latest container against the tree of commit 1cc8607.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 483 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.51s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 484 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.49s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new test (cargo test --all, default features) ==
+test undoc_api::test::raw_device_list_needs_a_devices_array_which_may_be_empty ... ok
+
+== the new test against the tree that passes every body ==
+The tree of commit 1cc8607 with the devices-array check taken out, and the test kept.
+$ cargo test --all -- raw_device_list_needs
+test undoc_api::test::raw_device_list_needs_a_devices_array_which_may_be_empty ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out
+(the body {"status": 200, "message": "ok"} was accepted)
+
+== the room check against a redaction that gives every room the same placeholder ==
+The tree of commit 4aee0d4 and the tree of commit 1cc8607, each with the room numbering changed so that every room gets number 1.
+$ cargo test --all -- device_list_dump_of_the_samples
+commit 4aee0d4: test result: ok. 1 passed; 0 failed (the old check counted entries keyed by the raw room id and did not see it)
+commit 1cc8607: test undoc_api::test::device_list_dump_of_the_samples_has_no_names_and_no_room_ids ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out
+(undoc-device-list.json: two rooms share a placeholder, left: 1, right: 3)
