@@ -954,7 +954,7 @@ impl GoveeUndocumentedApi {
     /// when capturing metadata for an unsupported device, eg:
     /// <https://github.com/wez/govee2mqtt/issues/173>.
     ///
-    /// Callers must pass the result through `redact_device_list_json`
+    /// Callers must pass the result through `build_device_list_dump`
     /// before logging or printing it.
     pub async fn get_device_list_raw(&self, token: &str) -> anyhow::Result<JsonValue> {
         let response = self.device_list_request(token)?.send().await?;
@@ -1672,20 +1672,89 @@ const DEVICE_ID_KEY: &str = "device";
 const DEVICE_NUMBER_KEY: &str = "deviceId";
 const BLE_NAME_KEY: &str = "bleName";
 
-/// Redacts the IoT topic, secret code, tokens, Wi-Fi network name, MAC
-/// addresses, device ids (the `device` string and the numeric `deviceId`)
-/// and BLE names in a raw device list JSON document, in place, so that
-/// `get_device_list_raw` output does not carry the credentials of the
-/// account's IoT channel or the identity of the owner's network and
-/// hardware. Device names and SKUs are left in.
+/// The room a device is in. The id links a device to its entry in `groups`.
+const ROOM_ID_KEY: &str = "groupId";
+
+/// A key holds a name given by the account owner (a device, a sub-device, a
+/// room, or whatever name-like key Govee adds next) when it is `name` or
+/// ends in `Name`. The match is case-sensitive.
+const NAME_KEY: &str = "name";
+const NAME_KEY_SUFFIX: &str = "Name";
+
+fn is_name_key(key: &str) -> bool {
+    key == NAME_KEY || key.ends_with(NAME_KEY_SUFFIX)
+}
+
+/// What `build_device_list_dump` returns.
+#[derive(Debug)]
+pub struct DeviceListDump {
+    /// The filtered and redacted document, ready to print.
+    pub json: JsonValue,
+    /// How many devices are in `json`. With a SKU filter, zero means no
+    /// device of that SKU is in the account.
+    pub device_count: usize,
+}
+
+/// Turns a raw account device list into the document `undoc dump-devices`
+/// prints. It needs no login, so the command's output can be tested.
 ///
-/// A device id, numeric device id or BLE name is replaced by a numbered
-/// placeholder (`<redacted: device id 2>`), not a fixed one: within one
-/// document the same value gets the same number wherever it appears (the
-/// entry itself and the copy inside `deviceSettings`) and different values
-/// get different numbers, so entries can still be matched up. The numbers
-/// follow the order of first appearance and say nothing about the values.
-/// An empty id has nothing to hide and is kept.
+/// With a SKU, only the devices of that SKU are kept (the comparison
+/// ignores letter case) and `groups` is left out, and this happens before
+/// anything is redacted: the numbered placeholders then count only the
+/// devices that are printed, so their numbers say nothing about the rest of
+/// the account. Without a SKU the whole list is kept.
+///
+/// See `redact_device_list_json` for what is redacted.
+pub fn build_device_list_dump(mut raw: JsonValue, sku: Option<&str>) -> DeviceListDump {
+    if let Some(sku) = sku {
+        if let Some(root) = raw.as_object_mut() {
+            root.remove("groups");
+        }
+        if let Some(devices) = raw.get_mut("devices").and_then(|d| d.as_array_mut()) {
+            devices.retain(|device| {
+                device
+                    .get("sku")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(sku))
+            });
+        }
+    }
+
+    redact_device_list_json(&mut raw);
+
+    let device_count = raw
+        .get("devices")
+        .and_then(|d| d.as_array())
+        .map_or(0, |d| d.len());
+    DeviceListDump {
+        json: raw,
+        device_count,
+    }
+}
+
+/// Redacts the IoT topic, secret code, tokens, Wi-Fi network name, MAC
+/// addresses, device ids (the `device` string and the numeric `deviceId`),
+/// BLE names, room ids (`groupId`) and every name (a key that is `name` or
+/// ends in `Name`) in a raw device list JSON document, in place, so that
+/// `get_device_list_raw` output does not carry the credentials of the
+/// account's IoT channel or the identity of the owner's network, hardware,
+/// devices and rooms. SKUs, type codes, versions, settings and readings
+/// are left in.
+///
+/// A device id, numeric device id, BLE name, room id or name is replaced by
+/// a numbered placeholder (`<redacted: device id 2>`), not a fixed one:
+/// within one document the same value gets the same number wherever it
+/// appears (the entry itself and the copy inside `deviceSettings`) and
+/// different values get different numbers, so entries can still be matched
+/// up, and a device still points at its room entry. The numbers follow the
+/// order of first appearance and say nothing about the values. Each kind
+/// has its own series, and all names share one. Ids are compared without
+/// regard to letter case and surrounding spaces; names are compared as
+/// written, so `Desk` and `DESK` get different numbers. Null and empty
+/// values stay as they are, and so does a room id of `0` (no room).
+///
+/// The Wi-Fi network name and the BLE name have their own rules above and
+/// are not treated as plain names.
 ///
 /// Embedded-JSON string fields (eg: `deviceExt.deviceSettings`) are
 /// expanded to objects so the redaction reaches inside them, wherever they
@@ -1702,6 +1771,8 @@ struct DeviceListRedactor {
     device_ids: HashMap<String, usize>,
     device_numbers: HashMap<String, usize>,
     ble_names: HashMap<String, usize>,
+    rooms: HashMap<String, usize>,
+    names: HashMap<String, usize>,
 }
 
 /// Which numbered placeholder `number_identifier` writes.
@@ -1710,6 +1781,8 @@ enum Identifier {
     DeviceId,
     DeviceNumber,
     BleName,
+    Room,
+    Name,
 }
 
 impl DeviceListRedactor {
@@ -1725,6 +1798,10 @@ impl DeviceListRedactor {
                         self.number_identifier(child, Identifier::DeviceNumber);
                     } else if key == BLE_NAME_KEY {
                         self.number_identifier(child, Identifier::BleName);
+                    } else if key == ROOM_ID_KEY {
+                        self.number_identifier(child, Identifier::Room);
+                    } else if is_name_key(key) {
+                        self.number_identifier(child, Identifier::Name);
                     } else {
                         self.redact(child);
                     }
@@ -1752,28 +1829,38 @@ impl DeviceListRedactor {
         }
     }
 
-    /// Replaces the value of a device id, numeric device id or BLE name key
-    /// with its numbered placeholder. Null and empty values hold nothing to
-    /// hide and stay as they are; a nested object or array is searched
-    /// like any other value.
+    /// Replaces the value of a device id, numeric device id, BLE name, room
+    /// id or name key with its numbered placeholder. Null, boolean and empty
+    /// values hold nothing to hide and stay as they are, and so does a room
+    /// id of zero (no room); a nested object or array is searched like any
+    /// other value.
     fn number_identifier(&mut self, value: &mut JsonValue, kind: Identifier) {
         if matches!(value, JsonValue::Object(_) | JsonValue::Array(_)) {
             self.redact(value);
             return;
         }
         let raw = match &*value {
-            JsonValue::Null => return,
+            JsonValue::Null | JsonValue::Bool(_) => return,
             JsonValue::String(s) if s.trim().is_empty() => return,
             JsonValue::String(s) => s.clone(),
-            scalar => scalar.to_string(),
+            number => number.to_string(),
         };
+        if matches!(kind, Identifier::Room) && is_zero(value) {
+            return;
+        }
         // The API writes ids in upper case, but a copy in another case is
-        // still the same device.
-        let key = raw.trim().to_ascii_uppercase();
+        // still the same device. A name is compared as written: the owner
+        // may have named two things alike but for the letter case.
+        let key = match kind {
+            Identifier::Name => raw,
+            _ => raw.trim().to_ascii_uppercase(),
+        };
         let (numbers, what) = match kind {
             Identifier::DeviceId => (&mut self.device_ids, "device id"),
             Identifier::DeviceNumber => (&mut self.device_numbers, "device number"),
             Identifier::BleName => (&mut self.ble_names, "BLE name"),
+            Identifier::Room => (&mut self.rooms, "room"),
+            Identifier::Name => (&mut self.names, "name"),
         };
         let next = numbers.len() + 1;
         let number = *numbers.entry(key).or_insert(next);
@@ -1781,10 +1868,20 @@ impl DeviceListRedactor {
     }
 }
 
+/// Whether a value is the number zero or the text `0`.
+fn is_zero(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Number(n) => n.as_f64() == Some(0.0),
+        JsonValue::String(s) => s.trim() == "0",
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::platform_api::from_json;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3725,10 +3822,17 @@ mod test {
             .unwrap()
             .starts_with("<redacted"));
 
-        // Everything else the dump exists to capture stays in.
+        // Everything else the dump exists to capture stays in. The name and
+        // the room are blanked (see the tests below).
         assert_eq!(first["sku"], "H7180");
-        assert_eq!(first["deviceName"], "Rice Cooker");
-        assert_eq!(first["groupId"], 1001);
+        assert!(first["deviceName"]
+            .as_str()
+            .unwrap()
+            .starts_with("<redacted: name "));
+        assert!(first["groupId"]
+            .as_str()
+            .unwrap()
+            .starts_with("<redacted: room "));
         assert_eq!(first_settings["cookMode"], 3);
     }
 
@@ -3782,5 +3886,356 @@ mod test {
         // The other fields of the entry are untouched.
         assert_eq!(first["sku"], "H7180");
         assert_eq!(first["deviceExt"]["deviceSettings"]["cookMode"], 3);
+    }
+
+    /// Every numbered placeholder in a document, by kind: `<redacted: room 3>`
+    /// is number 3 of the kind `room`. It looks inside strings of embedded
+    /// JSON too, though a dump has those expanded already.
+    fn placeholder_series(value: &JsonValue) -> BTreeMap<String, BTreeSet<usize>> {
+        fn walk(value: &JsonValue, found: &mut BTreeMap<String, BTreeSet<usize>>) {
+            match value {
+                JsonValue::Object(map) => map.values().for_each(|v| walk(v, found)),
+                JsonValue::Array(items) => items.iter().for_each(|v| walk(v, found)),
+                JsonValue::String(s) => {
+                    let inner = s
+                        .strip_prefix("<redacted: ")
+                        .and_then(|s| s.strip_suffix('>'));
+                    if let Some((kind, number)) = inner.and_then(|i| i.rsplit_once(' ')) {
+                        if let Ok(number) = number.parse::<usize>() {
+                            found.entry(kind.to_string()).or_default().insert(number);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = BTreeMap::new();
+        walk(value, &mut found);
+        found
+    }
+
+    /// Every series of placeholders in the document counts 1, 2, 3 and so on
+    /// without a gap.
+    fn assert_series_start_at_one(value: &JsonValue, what: &str) {
+        let series = placeholder_series(value);
+        assert!(!series.is_empty(), "{what}: no placeholders at all");
+        for (kind, numbers) in series {
+            assert_eq!(
+                numbers.iter().copied().collect::<Vec<_>>(),
+                (1..=numbers.len()).collect::<Vec<_>>(),
+                "{what}: the {kind} placeholders do not run from 1 without a gap"
+            );
+        }
+    }
+
+    /// The text of every name in a raw document, and every non-zero room id,
+    /// found the way the redaction finds them, embedded JSON included.
+    fn names_and_rooms(value: &JsonValue, names: &mut Vec<String>, rooms: &mut Vec<String>) {
+        match value {
+            JsonValue::Object(map) => {
+                for (key, child) in map {
+                    let text = match child {
+                        JsonValue::String(s) => s.clone(),
+                        JsonValue::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if key == "groupId" {
+                        if !text.is_empty() && text != "0" {
+                            rooms.push(text);
+                        }
+                    } else if (key == "name" || key.ends_with("Name"))
+                        && key != "wifiName"
+                        && key != "bleName"
+                        && !text.is_empty()
+                    {
+                        names.push(text);
+                    }
+                    names_and_rooms(child, names, rooms);
+                }
+            }
+            JsonValue::Array(items) => items
+                .iter()
+                .for_each(|item| names_and_rooms(item, names, rooms)),
+            JsonValue::String(s) if s.starts_with('{') || s.starts_with('[') => {
+                if let Ok(embedded) = serde_json::from_str::<JsonValue>(s) {
+                    names_and_rooms(&embedded, names, rooms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    const ACCOUNT_SAMPLES: [(&str, &str); 3] = [
+        (
+            "undoc-device-list.json",
+            include_str!("../test-data/undoc-device-list.json"),
+        ),
+        (
+            "undoc-device-list-issue-21.json",
+            include_str!("../test-data/undoc-device-list-issue-21.json"),
+        ),
+        ("issue14.json", include_str!("../test-data/issue14.json")),
+    ];
+
+    /// Names are blanked wherever they sit: the `name` key of a sub-device,
+    /// `deviceName` in the entry and in `deviceSettings`, `groupName`, and a
+    /// made-up key that ends in `Name`. The same text gets the same number
+    /// everywhere, different text a different one, and text that differs
+    /// only in letter case counts as different. Empty, null and missing
+    /// names stay as they are, and the Wi-Fi name and BLE name keep their own
+    /// rules.
+    #[test]
+    fn device_list_redaction_replaces_names_with_numbered_placeholders() {
+        let mut value = json!({
+            "devices": [
+                {
+                    "sku": "H7180",
+                    "deviceName": "Desk",
+                    "roomName": "Desk",
+                    "deviceExt": {
+                        "deviceSettings":
+                            "{\"deviceName\":\"Desk\",\"cookMode\":3,\
+                             \"wifiName\":\"Desk\",\"bleName\":\"Desk\",\
+                             \"subDevices\":{\"sub_0\":{\"name\":\"DESK\"},\
+                             \"sub_1\":{\"name\":\"Lamp\"},\"sub_2\":{\"name\":\"\"}}}"
+                    }
+                },
+                {
+                    "sku": "H6072",
+                    "deviceName": "desk",
+                    "groupName": "Lamp"
+                },
+                {
+                    "sku": "H6058",
+                    "deviceName": "",
+                    "otherName": null
+                },
+                {
+                    "sku": "H6159"
+                }
+            ]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        assert!(!dumped.contains("Desk"), "name leaked: {dumped}");
+        assert!(!dumped.contains("DESK"), "name leaked: {dumped}");
+        assert!(!dumped.contains("desk"), "name leaked: {dumped}");
+        assert!(!dumped.contains("Lamp"), "name leaked: {dumped}");
+
+        let first = &value["devices"][0];
+        let settings = &first["deviceExt"]["deviceSettings"];
+        let name = first["deviceName"].as_str().unwrap();
+        assert!(name.starts_with("<redacted: name "), "{name}");
+        // Same text, same number, wherever it sits and whatever the key.
+        assert_eq!(first["deviceName"], first["roomName"]);
+        assert_eq!(first["deviceName"], settings["deviceName"]);
+        // Different text, or the same text in another letter case, differs.
+        assert_ne!(first["deviceName"], settings["subDevices"]["sub_0"]["name"]);
+        assert_ne!(first["deviceName"], value["devices"][1]["deviceName"]);
+        assert_ne!(
+            settings["subDevices"]["sub_0"]["name"],
+            value["devices"][1]["deviceName"]
+        );
+        assert_ne!(settings["subDevices"]["sub_1"]["name"], first["deviceName"]);
+        assert_eq!(
+            settings["subDevices"]["sub_1"]["name"],
+            value["devices"][1]["groupName"]
+        );
+        // The Wi-Fi name and the BLE name follow their own rules.
+        assert_eq!(settings["wifiName"], "<redacted>");
+        assert!(settings["bleName"]
+            .as_str()
+            .unwrap()
+            .starts_with("<redacted: BLE name "));
+        // Nothing to hide, nothing changed.
+        assert_eq!(settings["subDevices"]["sub_2"]["name"], "");
+        assert_eq!(value["devices"][2]["deviceName"], "");
+        assert_eq!(value["devices"][2]["otherName"], JsonValue::Null);
+        assert!(value["devices"][3].get("deviceName").is_none());
+        // What the dump exists to capture is not a name.
+        assert_eq!(first["sku"], "H7180");
+        assert_eq!(settings["cookMode"], 3);
+        assert_series_start_at_one(&value, "names");
+    }
+
+    /// `groupId` links a device to its entry in `groups`, so it gets a
+    /// numbered placeholder, the same one on both sides. `0` (no room), an
+    /// empty value, null and a missing key stay as they are.
+    #[test]
+    fn device_list_redaction_replaces_room_ids_and_keeps_zero_empty_and_missing() {
+        let mut value = json!({
+            "devices": [
+                {"sku": "H7180", "groupId": 5685477},
+                {"sku": "H6072", "groupId": 5685478},
+                {"sku": "H6058", "groupId": 5685477},
+                {"sku": "H6159", "groupId": "5685477"},
+                {"sku": "H6199", "groupId": 0},
+                {"sku": "H6200", "groupId": "0"},
+                {"sku": "H6201", "groupId": ""},
+                {"sku": "H6202", "groupId": null},
+                {"sku": "H6203"}
+            ],
+            "groups": [
+                {"groupId": 5685477, "groupName": "Bedroom"},
+                {"groupId": 5685478, "groupName": "Family Room"}
+            ]
+        });
+
+        redact_device_list_json(&mut value);
+
+        let dumped = serde_json::to_string(&value).unwrap();
+        for leaked in ["5685477", "5685478", "Bedroom", "Family Room"] {
+            assert!(!dumped.contains(leaked), "{leaked} leaked: {dumped}");
+        }
+
+        let devices = &value["devices"];
+        let groups = &value["groups"];
+        let room = devices[0]["groupId"].as_str().unwrap();
+        assert!(room.starts_with("<redacted: room "), "{room}");
+        // A device points at the placeholder of its room entry, whether the
+        // id was written as a number or as a string.
+        assert_eq!(devices[0]["groupId"], groups[0]["groupId"]);
+        assert_eq!(devices[1]["groupId"], groups[1]["groupId"]);
+        assert_eq!(devices[2]["groupId"], groups[0]["groupId"]);
+        assert_eq!(devices[3]["groupId"], groups[0]["groupId"]);
+        assert_ne!(groups[0]["groupId"], groups[1]["groupId"]);
+        assert_ne!(groups[0]["groupName"], groups[1]["groupName"]);
+        // No room, empty, null and missing stay.
+        assert_eq!(devices[4]["groupId"], 0);
+        assert_eq!(devices[5]["groupId"], "0");
+        assert_eq!(devices[6]["groupId"], "");
+        assert_eq!(devices[7]["groupId"], JsonValue::Null);
+        assert!(devices[8].get("groupId").is_none());
+        assert_series_start_at_one(&value, "rooms");
+    }
+
+    /// The three account samples in `test-data` hold 161 device names, 8
+    /// sub-device names and 16 room names, and room ids. None of them is in
+    /// the dump, and a device with a room still points at the placeholder of
+    /// the matching room entry.
+    #[test]
+    fn device_list_dump_of_the_samples_has_no_names_and_no_room_ids() {
+        let mut with_room = 0;
+        for (file, text) in ACCOUNT_SAMPLES {
+            let raw: JsonValue = serde_json::from_str(text).unwrap();
+            let (mut names, mut rooms) = (vec![], vec![]);
+            names_and_rooms(&raw, &mut names, &mut rooms);
+            assert!(!names.is_empty() && !rooms.is_empty(), "{file}: no data");
+
+            let dump = build_device_list_dump(raw.clone(), None);
+            let dumped = serde_json::to_string(&dump.json).unwrap();
+            for name in &names {
+                assert!(!dumped.contains(name.as_str()), "{file}: {name} leaked");
+            }
+            for room in &rooms {
+                assert!(
+                    !dumped.contains(room.as_str()),
+                    "{file}: room {room} leaked"
+                );
+            }
+            assert_eq!(dump.device_count, raw["devices"].as_array().unwrap().len());
+
+            // Every device points at the placeholder of its room entry.
+            let mut placeholder_of_room = HashMap::new();
+            for (before, after) in raw["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(dump.json["groups"].as_array().unwrap())
+            {
+                let placeholder = after["groupId"].as_str().unwrap();
+                assert!(placeholder.starts_with("<redacted: room "), "{file}");
+                assert!(after["groupName"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("<redacted: name "));
+                placeholder_of_room.insert(before["groupId"].to_string(), placeholder);
+            }
+            assert_eq!(
+                placeholder_of_room.len(),
+                raw["groups"].as_array().unwrap().len(),
+                "{file}: two rooms share a placeholder"
+            );
+            for (before, after) in raw["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(dump.json["devices"].as_array().unwrap())
+            {
+                if before["groupId"] == 0 {
+                    assert_eq!(after["groupId"], 0, "{file}");
+                } else {
+                    with_room += 1;
+                    let expected = placeholder_of_room[&before["groupId"].to_string()];
+                    assert_eq!(after["groupId"], expected, "{file}");
+                }
+            }
+            assert_series_start_at_one(&dump.json, file);
+        }
+        // issue14.json has rooms but no device in one; the other two do.
+        assert!(with_room > 0, "no sample device has a room");
+    }
+
+    /// With a SKU the dump holds only that model, matched without regard to
+    /// letter case, and no `groups`. The filter runs before the redaction, so
+    /// the numbers count only the printed devices: the 23 H5080 entries of
+    /// the large sample number 1 to 23, not their place in the whole
+    /// account.
+    #[test]
+    fn device_list_dump_with_a_sku_keeps_only_that_model_and_numbers_from_one() {
+        let raw: JsonValue = serde_json::from_str(ACCOUNT_SAMPLES[1].1).unwrap();
+        let in_account = |sku: &str| {
+            raw["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["sku"] == sku)
+                .count()
+        };
+        assert_eq!(in_account("H5080"), 23);
+        assert!(raw.get("groups").is_some());
+
+        for spelling in ["H5080", "h5080"] {
+            let dump = build_device_list_dump(raw.clone(), Some(spelling));
+            let devices = dump.json["devices"].as_array().unwrap();
+            assert_eq!(dump.device_count, 23, "{spelling}");
+            assert_eq!(devices.len(), 23, "{spelling}");
+            assert!(devices.iter().all(|d| d["sku"] == "H5080"), "{spelling}");
+            assert!(dump.json.get("groups").is_none(), "{spelling}");
+            // Everything else at the top level is kept.
+            assert_eq!(dump.json["status"], raw["status"], "{spelling}");
+
+            let series = placeholder_series(&dump.json);
+            assert_eq!(
+                series["device id"],
+                (1..=23).collect::<BTreeSet<_>>(),
+                "{spelling}: the ids are numbered over the whole account"
+            );
+            assert_series_start_at_one(&dump.json, spelling);
+        }
+
+        // Another model has its own numbers, again from 1.
+        let h6008 = build_device_list_dump(raw.clone(), Some("H6008"));
+        assert_eq!(h6008.device_count, in_account("H6008"));
+        assert_series_start_at_one(&h6008.json, "H6008");
+    }
+
+    /// A SKU nobody has gives an empty list, a count of zero for the
+    /// command's note on stderr, and no `groups`. Without a SKU the whole
+    /// list stays, `groups` included.
+    #[test]
+    fn device_list_dump_reports_when_no_device_has_the_sku() {
+        let raw: JsonValue = serde_json::from_str(ACCOUNT_SAMPLES[0].1).unwrap();
+
+        let none = build_device_list_dump(raw.clone(), Some("H7180"));
+        assert_eq!(none.device_count, 0);
+        assert_eq!(none.json["devices"], json!([]));
+        assert!(none.json.get("groups").is_none());
+
+        let all = build_device_list_dump(raw.clone(), None);
+        assert_eq!(all.device_count, 10);
+        assert_eq!(all.json["groups"].as_array().unwrap().len(), 3);
     }
 }

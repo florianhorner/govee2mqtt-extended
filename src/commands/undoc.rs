@@ -1,6 +1,10 @@
 use crate::service::iot::start_iot_client;
 use std::sync::Arc;
 
+/// Printed to stderr on every `dump-devices` run, so stdout stays pure JSON.
+const DUMP_DEVICES_WARNING: &str = "Names, rooms, ids and network details are blanked. \
+Fields this tool does not know pass through unchanged, so read the output before posting it.";
+
 #[derive(clap::Parser, Debug)]
 pub struct UndocCommand {
     #[command(subcommand)]
@@ -15,21 +19,28 @@ enum SubCommand {
     OneClick {
         name: String,
     },
-    /// Dump the account API device list as raw JSON, with credentials redacted.
+    /// Dump the account API device list as raw JSON, with private data blanked.
     ///
     /// This is the capture path for devices the Platform API does not
     /// return (eg: H7180, <https://github.com/wez/govee2mqtt/issues/173>):
     /// the typed parse drops fields it does not model, so this prints the
     /// raw response instead, with embedded JSON strings expanded for
-    /// readability and the IoT topic, secret code, tokens, Wi-Fi network
+    /// readability.
+    ///
+    /// Blanked: the IoT topic, secret code and tokens, the Wi-Fi network
     /// name, MAC addresses, device ids (the `device` string and the numeric
-    /// `deviceId`) and BLE names redacted. A device id or BLE name is shown
-    /// as a numbered placeholder, the same number for the same device, so
-    /// entries can still be matched up. An embedded JSON string that does
-    /// not parse is withheld whole. Device names are left in, so look the
-    /// output over before posting it publicly.
+    /// `deviceId`), BLE names, every device, sub-device and room name (any
+    /// key that is `name` or ends in `Name`), and room ids (`groupId`). A
+    /// blanked id or name is shown as a numbered placeholder, the same
+    /// number for the same text, so entries can still be matched up. An
+    /// embedded JSON string that does not parse is withheld whole.
+    ///
+    /// Everything else passes through, including fields this tool does not
+    /// know, so look the output over before posting it publicly. The same
+    /// warning is printed to stderr on each run; stdout is the JSON only.
     DumpDevices {
-        /// Only show devices with this SKU (eg: H7180)
+        /// Only show devices with this SKU (eg: H7180), in any letter case.
+        /// The room list is left out too.
         #[arg(long)]
         sku: Option<String>,
     },
@@ -59,20 +70,19 @@ impl UndocCommand {
                 println!("{items:#?}");
             }
             SubCommand::DumpDevices { sku } => {
+                eprintln!("{DUMP_DEVICES_WARNING}");
                 let client = args.undoc_args.api_client()?;
                 let acct = client.login_account_cached().await?;
-                let mut raw = client.get_device_list_raw(&acct.token).await?;
-                crate::undoc_api::redact_device_list_json(&mut raw);
+                let raw = client.get_device_list_raw(&acct.token).await?;
+                let dump = crate::undoc_api::build_device_list_dump(raw, sku.as_deref());
 
                 if let Some(sku) = sku {
-                    if let Some(devices) = raw.get_mut("devices").and_then(|d| d.as_array_mut()) {
-                        devices.retain(|device| {
-                            device.get("sku").and_then(|s| s.as_str()) == Some(sku.as_str())
-                        });
+                    if dump.device_count == 0 {
+                        eprintln!("No device with SKU {sku} in the account; the dump is empty.");
                     }
                 }
 
-                println!("{}", serde_json::to_string_pretty(&raw)?);
+                println!("{}", serde_json::to_string_pretty(&dump.json)?);
             }
             SubCommand::OneClick { name } => {
                 let client = args.undoc_args.api_client()?;
