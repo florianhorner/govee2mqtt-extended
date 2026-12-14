@@ -954,6 +954,9 @@ impl GoveeUndocumentedApi {
     /// when capturing metadata for an unsupported device, eg:
     /// <https://github.com/wez/govee2mqtt/issues/173>.
     ///
+    /// A response without a `devices` array is an error, as it is for the
+    /// typed `get_device_list`.
+    ///
     /// Callers must pass the result through `build_device_list_dump`
     /// before logging or printing it.
     pub async fn get_device_list_raw(&self, token: &str) -> anyhow::Result<JsonValue> {
@@ -965,7 +968,7 @@ impl GoveeUndocumentedApi {
 
         let resp: JsonValue = http_response_body(response).await?;
 
-        Ok(resp)
+        require_devices_array(resp)
     }
 
     pub async fn get_scenes_for_device(sku: &str) -> anyhow::Result<Vec<LightEffectCategory>> {
@@ -1693,6 +1696,20 @@ pub struct DeviceListDump {
     /// How many devices are in `json`. With a SKU filter, zero means no
     /// device of that SKU is in the account.
     pub device_count: usize,
+}
+
+/// A successful device list response always has a `devices` array, empty
+/// for an account with no devices. A body without one, such as an error
+/// message that arrived with a 200 status, is rejected here as the typed
+/// `get_device_list` rejects it, so that `--sku` never reports it as "no
+/// device with this SKU". The body is left out of the error because it has
+/// not been redacted.
+fn require_devices_array(resp: JsonValue) -> anyhow::Result<JsonValue> {
+    if resp.get("devices").is_some_and(JsonValue::is_array) {
+        Ok(resp)
+    } else {
+        anyhow::bail!("the device list response has no devices array")
+    }
 }
 
 /// Turns a raw account device list into the document `undoc dump-devices`
@@ -4237,5 +4254,33 @@ mod test {
         let all = build_device_list_dump(raw.clone(), None);
         assert_eq!(all.device_count, 10);
         assert_eq!(all.json["groups"].as_array().unwrap().len(), 3);
+    }
+
+    /// A response body without a `devices` array is an error, not an
+    /// account with no matching device. An empty array is still valid, and
+    /// the error does not repeat the unredacted body.
+    #[test]
+    fn raw_device_list_needs_a_devices_array_which_may_be_empty() {
+        for body in [
+            json!({"status": 200, "message": "ok"}),
+            json!({"message": "token abc123 expired"}),
+            json!({"devices": null}),
+            json!({"devices": {}}),
+            json!({"devices": "none"}),
+            json!([]),
+            JsonValue::Null,
+        ] {
+            let err = require_devices_array(body.clone()).unwrap_err().to_string();
+            assert_eq!(err, "the device list response has no devices array");
+        }
+
+        let empty = json!({"devices": []});
+        assert_eq!(require_devices_array(empty.clone()).unwrap(), empty);
+        let sample: JsonValue = serde_json::from_str(ACCOUNT_SAMPLES[0].1).unwrap();
+        assert_eq!(require_devices_array(sample.clone()).unwrap(), sample);
+
+        // An account with no devices passes the check and reports no match.
+        let none = build_device_list_dump(require_devices_array(empty).unwrap(), Some("H7180"));
+        assert_eq!(none.device_count, 0);
     }
 }
