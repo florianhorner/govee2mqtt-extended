@@ -1087,8 +1087,8 @@ impl State {
     /// The AWS IoT session to send a device command over in place of a LAN
     /// record that has gone quiet: the device has such a record, nothing has
     /// answered there lately, and the session can carry the device's
-    /// commands. The whole Dream View round trip uses it, so that switching
-    /// off takes the route switching on did.
+    /// commands. Switching Dream View off uses it for the colour write and
+    /// the power restore.
     async fn iot_in_place_of_lan<'a>(
         &self,
         device: &'a Device,
@@ -1106,45 +1106,32 @@ impl State {
     /// movie style, full saturation. The Platform API's `dreamViewToggle`
     /// answers 400 "The device does not has DreamView" on the H605C even
     /// though the device advertises the capability, so the BLE-style frame
-    /// rides `ptReal`: over the LAN when the device has answered there
-    /// lately (sent twice, UDP has no acknowledgement), otherwise over the
-    /// AWS IoT session, which is the route verified on the H605C. A device
-    /// whose LAN record has gone quiet still gets the LAN frame when there
-    /// is no IoT session to carry it. Leaving the mode is any colour write:
-    /// see `device_leave_video_mode`.
+    /// rides `ptReal` over the AWS IoT session, the route verified on the
+    /// H605C. It is sent over that session only, whether or not the device
+    /// also answers on the LAN: nobody has seen the frame work over the
+    /// LAN, and a UDP send gets no reply, so a strip that ignored it would
+    /// still show the switch as on. Without a session or an account entry
+    /// for the device nothing is sent, the record stays as it was and
+    /// nothing is published. Leaving the mode is any colour write: see
+    /// `device_leave_video_mode`.
     pub async fn device_set_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let encoded = crate::ble::video_mode_command(true, false, 100).base64();
 
-        // A UDP send succeeds with nobody listening, so a device that has
-        // gone quiet on the LAN is left to the IoT session when there is one.
-        let stand_in = self.iot_in_place_of_lan(device).await;
-
-        if stand_in.is_none() {
-            if let Some(lan_dev) = &device.lan_device {
-                log::info!("Using LAN API to set {device} video mode");
-                lan_dev.send_real(encoded.clone()).await?;
-                sleep(Duration::from_millis(300)).await;
-                lan_dev.send_real(encoded).await?;
-                return self.latch_video_mode_on(device).await;
-            }
-        }
-
-        let iot = match stand_in {
-            Some(iot) => Some(iot),
-            None => self
-                .get_iot_client()
-                .await
-                .zip(device.undoc_device_info.as_ref()),
-        };
-        if let Some((iot, info)) = iot {
+        if let Some((iot, info)) = self
+            .get_iot_client()
+            .await
+            .zip(device.undoc_device_info.as_ref())
+        {
             log::info!("Using IoT API to set {device} video mode");
             iot.send_real(&info.entry, encoded).await?;
             return self.latch_video_mode_on(device).await;
         }
 
         anyhow::bail!(
-            "Unable to set video mode for {device}: it answers neither on the \
-             LAN nor through the AWS IoT session"
+            "Unable to start video mode for {device}: it is sent through the Govee \
+             account connection (AWS IoT), and there is no session or no account \
+             entry for this device. Check that the Govee account login is configured \
+             and working. Nothing was sent."
         );
     }
 
@@ -1181,9 +1168,24 @@ impl State {
     /// switched off again through the whole-device power switch, because a
     /// device whose `type` the Platform API leaves out has no light-only
     /// power command.
+    ///
+    /// A device the bridge has recorded as out of video mode is left alone:
+    /// writing the colour would wake a dark strip and wipe a running scene,
+    /// for example when an automation switches Dream View off every time the
+    /// TV goes off. With the record on or unknown the exit is sent. The
+    /// record is read here, after the caller waited for the device's turn.
+    ///
+    /// The power-off of a light that was off is attempted whatever became of
+    /// the colour write and of the status read and Home Assistant update
+    /// behind it: those can fail after the colour has reached the device,
+    /// and the strip would stay on. The first error is returned.
     pub async fn device_leave_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let stored = self.device_by_id(&device.id).await;
         let current = stored.as_ref().unwrap_or(device);
+        if current.video_mode() == Some(false) {
+            log::info!("{device} is recorded as out of video mode; nothing to send");
+            return Ok(());
+        }
         let state = current.device_state();
         let was_powered_off = current.is_powered_off() == Some(true);
         // What to write back: the colour the bridge last sent that the
@@ -1213,34 +1215,40 @@ impl State {
         };
         let target = without_lan.as_ref().unwrap_or(device);
 
-        if let Some((iot, info)) = &stand_in {
-            log::info!("Using IoT API to leave video mode on {device}");
-            match restore {
-                PendingColor::Kelvin(kelvin) => {
-                    iot.set_color_temperature(&info.entry, kelvin).await?;
+        let colour_written: anyhow::Result<()> = async {
+            if let Some((iot, info)) = &stand_in {
+                log::info!("Using IoT API to leave video mode on {device}");
+                match restore {
+                    PendingColor::Kelvin(kelvin) => {
+                        iot.set_color_temperature(&info.entry, kelvin).await?;
+                    }
+                    PendingColor::Rgb(color) => {
+                        iot.set_color_rgb(&info.entry, color.r, color.g, color.b)
+                            .await?;
+                    }
                 }
-                PendingColor::Rgb(color) => {
-                    iot.set_color_rgb(&info.entry, color.r, color.g, color.b)
-                        .await?;
+                self.device_mut(&device.sku, &device.id)
+                    .await
+                    .set_active_scene(None);
+            } else {
+                match restore {
+                    PendingColor::Kelvin(kelvin) => {
+                        self.device_set_color_temperature(target, kelvin).await?;
+                    }
+                    PendingColor::Rgb(color) => {
+                        self.device_set_color_rgb(target, color.r, color.g, color.b)
+                            .await?;
+                    }
                 }
             }
+            Ok(())
+        }
+        .await;
+        if colour_written.is_ok() {
             self.device_mut(&device.sku, &device.id)
                 .await
-                .set_active_scene(None);
-        } else {
-            match restore {
-                PendingColor::Kelvin(kelvin) => {
-                    self.device_set_color_temperature(target, kelvin).await?;
-                }
-                PendingColor::Rgb(color) => {
-                    self.device_set_color_rgb(target, color.r, color.g, color.b)
-                        .await?;
-                }
-            }
+                .set_video_mode(false);
         }
-        self.device_mut(&device.sku, &device.id)
-            .await
-            .set_video_mode(false);
 
         let restored_power = if !was_powered_off {
             Ok(())
@@ -1255,7 +1263,16 @@ impl State {
         };
         // The device guard is released: notifying while holding it deadlocks.
         let notified = self.notify_of_state_change(&device.id).await;
-        restored_power.and(notified)
+        for (step, result) in [
+            ("colour write", &colour_written),
+            ("power-off", &restored_power),
+            ("Home Assistant update", &notified),
+        ] {
+            if let Err(err) = result {
+                log::error!("Leaving video mode on {device}: the {step} failed: {err:#}");
+            }
+        }
+        colour_written.and(restored_power).and(notified)
     }
 
     // Take care not to call this while you hold a mutable device

@@ -21,6 +21,7 @@ use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
 use crate::platform_api::{from_json, DeviceType};
 use crate::service::device::Device as ServiceDevice;
+use crate::service::quirks::dream_view_over_ptreal;
 use crate::service::state::StateHandle;
 use crate::temperature::TemperatureScale;
 use anyhow::Context;
@@ -1012,11 +1013,12 @@ async fn mqtt_switch_command(
 
     if instance == "powerSwitch" {
         state.device_power_on(&device, on).await?;
-    } else if instance == "dreamViewToggle" {
+    } else if instance == "dreamViewToggle" && dream_view_over_ptreal(&device.sku) {
         // Govee's cloud answers this toggle with 400 "The device does not
         // has DreamView" on the H605C although the device advertises the
-        // capability, so the switch drives the BLE-style video frame over
-        // ptReal instead; OFF writes the last colour back.
+        // capability, so for that model the switch drives the BLE-style
+        // video frame over ptReal instead; OFF writes the last colour back.
+        // Every other model keeps the cloud call below.
         if on {
             state.device_set_video_mode(&device).await?;
         } else {
@@ -2497,7 +2499,10 @@ mod tests {
             .connect("127.0.0.1", port.into(), Duration::from_secs(60), None)
             .await
             .expect("the fake broker accepts the connection");
-        HassClient { client }
+        HassClient {
+            client,
+            discovery: Arc::default(),
+        }
     }
 
     /// Payloads published to `topic` so far, or after `wait` at most.
@@ -2560,25 +2565,83 @@ mod tests {
         state
     }
 
-    /// The video-mode write over the LAN only moves the bridge's own latch.
-    /// The coordinator does not poll a LAN device after a control, so the
-    /// switch has to be told right away or it sits on its old state until
-    /// the next periodic query.
+    /// A connected client of a fake broker, for the AWS IoT session of a test.
+    async fn connected_client(port: u16) -> Client {
+        let client = Client::with_auto_id().expect("mosquitto client");
+        client
+            .connect("127.0.0.1", port.into(), Duration::from_secs(60), None)
+            .await
+            .expect("the fake broker accepts the connection");
+        client
+    }
+
+    /// The LAN discovery record of the TV backlight at `ip`.
+    fn tv_backlight_lan_record(ip: &str) -> crate::lan_api::LanDevice {
+        crate::lan_api::LanDevice {
+            ip: ip.parse().expect("loopback address"),
+            device: TV_BACKLIGHT_ID.to_string(),
+            sku: "H605C".to_string(),
+            ble_version_hard: String::new(),
+            ble_version_soft: String::new(),
+            wifi_version_hard: String::new(),
+            wifi_version_soft: String::new(),
+        }
+    }
+
+    /// The command Home Assistant sends to the Dream View Toggle's command
+    /// topic, through the handler that serves it.
+    async fn dream_view_command(
+        state: &StateHandle,
+        id: &str,
+        command: &str,
+    ) -> anyhow::Result<()> {
+        mqtt_switch_command(
+            Payload(command.to_string()),
+            Params(IdAndInst {
+                id: id.to_string(),
+                instance: "dreamViewToggle".to_string(),
+            }),
+            State(state.clone()),
+        )
+        .await
+    }
+
+    /// The video-mode write only moves the bridge's own latch. The
+    /// coordinator does not poll a LAN device after a control, so the switch
+    /// has to be told right away or it sits on its old state until the next
+    /// periodic query. The frame goes over AWS IoT even for a device that
+    /// has a LAN record.
     #[tokio::test]
-    async fn lan_video_mode_write_publishes_the_latched_switch_state() {
-        let (port, captured) = spawn_capturing_broker();
+    async fn video_mode_write_publishes_the_latched_switch_state() {
+        let (ha_port, ha) = spawn_capturing_broker();
+        let (iot_port, iot) = spawn_capturing_broker();
+        let entry = tv_backlight_undoc_entry();
+        let iot_topic = entry
+            .device_topic()
+            .expect("the H605C entry has an IoT topic")
+            .to_string();
         let state = tv_backlight_state(true).await;
-        state.set_hass_client(client_connected_to(port).await).await;
+        state
+            .set_hass_client(client_connected_to(ha_port).await)
+            .await;
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(
+                connected_client(iot_port).await,
+            ))
+            .await;
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_undoc_device_info(entry, None);
         let device = state
             .device_by_id(TV_BACKLIGHT_ID)
             .await
             .expect("device is in the state map");
         let topic = switch_instance_state_topic(&device, "dreamViewToggle");
 
-        state
-            .device_set_video_mode(&device)
+        dream_view_command(&state, TV_BACKLIGHT_ID, "ON")
             .await
-            .expect("the LAN write and the state publish succeed");
+            .expect("the IoT write and the state publish succeed");
 
         assert_eq!(
             state
@@ -2588,7 +2651,13 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            payloads_on(&captured, &topic, Duration::from_secs(3)).await,
+            payloads_on(&iot, &iot_topic, Duration::from_secs(3))
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(
+            payloads_on(&ha, &topic, Duration::from_secs(3)).await,
             ["ON"],
             "the Dream View Toggle state topic must carry the latch"
         );
@@ -2607,33 +2676,27 @@ mod tests {
         .expect("the fixture lists an H605C")
     }
 
-    /// The LAN discovery record is never cleared and a UDP send succeeds with
-    /// nobody listening, so a device that stopped answering on the LAN would
-    /// latch the switch ON without anything reaching it. A device that has
-    /// not answered on the LAN recently gets the frame over AWS IoT instead
-    /// when that session is up.
+    /// The frame goes over AWS IoT, once, whatever the LAN record says: the
+    /// device answered a moment ago, answered long ago or never did.
     #[tokio::test]
-    async fn video_mode_uses_iot_when_the_lan_record_is_stale() {
+    async fn video_mode_goes_over_iot_whatever_the_lan_record_says() {
         let entry = tv_backlight_undoc_entry();
         let topic = entry
             .device_topic()
             .expect("the H605C entry has an IoT topic")
             .to_string();
 
-        for (last_answer, expected_frames) in [
-            (Some(chrono::Utc::now()), 0),
-            (Some(chrono::Utc::now() - chrono::Duration::minutes(30)), 1),
-            (None, 1),
+        for last_answer in [
+            Some(chrono::Utc::now()),
+            Some(chrono::Utc::now() - chrono::Duration::minutes(30)),
+            None,
         ] {
             let (port, captured) = spawn_capturing_broker();
-            let client = Client::with_auto_id().expect("mosquitto client");
-            client
-                .connect("127.0.0.1", port.into(), Duration::from_secs(60), None)
-                .await
-                .expect("the fake broker accepts the connection");
             let state = tv_backlight_state(true).await;
             state
-                .set_iot_client(crate::service::iot::IotClient::from_client(client))
+                .set_iot_client(crate::service::iot::IotClient::from_client(
+                    connected_client(port).await,
+                ))
                 .await;
             {
                 let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
@@ -2641,37 +2704,163 @@ mod tests {
                 device.last_lan_device_update = last_answer;
                 device.last_lan_device_status_update = last_answer;
             }
-            let device = state
-                .device_by_id(TV_BACKLIGHT_ID)
-                .await
-                .expect("device is in the state map");
 
-            state
-                .device_set_video_mode(&device)
+            dream_view_command(&state, TV_BACKLIGHT_ID, "ON")
                 .await
                 .expect("the video-mode write succeeds");
 
-            let wait = if expected_frames == 0 {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_secs(3)
-            };
-            let frames = payloads_on(&captured, &topic, wait).await;
-            assert_eq!(
-                frames.len(),
-                expected_frames,
-                "last LAN answer {last_answer:?}"
+            let frames = payloads_on(&captured, &topic, Duration::from_secs(3)).await;
+            assert_eq!(frames.len(), 1, "last LAN answer {last_answer:?}");
+            assert!(
+                frames[0].contains("ptReal"),
+                "unexpected IoT payload: {}",
+                frames[0]
             );
-            if let Some(frame) = frames.first() {
-                assert!(frame.contains("ptReal"), "unexpected IoT payload: {frame}");
-            }
             assert_eq!(
                 state
                     .device_by_id(TV_BACKLIGHT_ID)
                     .await
                     .and_then(|d| d.video_mode()),
-                Some(true)
+                Some(true),
+                "last LAN answer {last_answer:?}"
             );
+        }
+    }
+
+    /// Nobody has seen the frame work over the LAN, and UDP gives no reply,
+    /// so a strip that ignored it would still show the switch as on. With a
+    /// fresh LAN record and an AWS IoT session the frame goes to IoT and
+    /// nothing goes to the device's LAN address.
+    #[tokio::test]
+    async fn video_mode_on_sends_nothing_over_the_lan() {
+        // The LAN record points at a loopback address of its own, where this
+        // test is the only listener on the device command port.
+        let device_lan = tokio::net::UdpSocket::bind("127.0.0.77:4003")
+            .await
+            .expect("listen where the device's LAN record points");
+        let entry = tv_backlight_undoc_entry();
+        let topic = entry
+            .device_topic()
+            .expect("the H605C entry has an IoT topic")
+            .to_string();
+        let (port, captured) = spawn_capturing_broker();
+        let state = tv_backlight_state(false).await;
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(
+                connected_client(port).await,
+            ))
+            .await;
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            device.set_lan_device(tv_backlight_lan_record("127.0.0.77"));
+            device.set_undoc_device_info(entry, None);
+            let now = Some(chrono::Utc::now());
+            device.last_lan_device_update = now;
+            device.last_lan_device_status_update = now;
+        }
+
+        dream_view_command(&state, TV_BACKLIGHT_ID, "ON")
+            .await
+            .expect("the video-mode write succeeds");
+
+        let frames = payloads_on(&captured, &topic, Duration::from_secs(3)).await;
+        assert_eq!(frames.len(), 1, "IoT frames: {frames:?}");
+        // The old LAN route sent its second copy 300 ms after the first.
+        let mut datagram = [0u8; 2048];
+        let heard = tokio::time::timeout(
+            Duration::from_millis(900),
+            device_lan.recv_from(&mut datagram),
+        )
+        .await;
+        assert!(
+            heard.is_err(),
+            "a datagram reached the device's LAN address"
+        );
+    }
+
+    /// Without an AWS IoT session, or without an account entry for the
+    /// device, there is no route for the frame. ON then says so, names the
+    /// Govee account login, sends nothing (not over the LAN either), leaves
+    /// the record as it was and publishes nothing.
+    #[tokio::test]
+    async fn video_mode_on_without_a_session_errors_and_changes_nothing() {
+        let device_lan = tokio::net::UdpSocket::bind("127.0.0.78:4003")
+            .await
+            .expect("listen where the device's LAN record points");
+        let entry = tv_backlight_undoc_entry();
+        let topic = entry
+            .device_topic()
+            .expect("the H605C entry has an IoT topic")
+            .to_string();
+
+        // (session, account entry): one of the two is missing each time.
+        for (with_session, with_entry) in [(false, true), (true, false)] {
+            let (ha_port, ha) = spawn_capturing_broker();
+            let (iot_port, iot) = spawn_capturing_broker();
+            let state = tv_backlight_state(false).await;
+            state
+                .set_hass_client(client_connected_to(ha_port).await)
+                .await;
+            if with_session {
+                state
+                    .set_iot_client(crate::service::iot::IotClient::from_client(
+                        connected_client(iot_port).await,
+                    ))
+                    .await;
+            }
+            {
+                let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+                device.set_lan_device(tv_backlight_lan_record("127.0.0.78"));
+                if with_entry {
+                    device.set_undoc_device_info(entry.clone(), None);
+                }
+                let now = Some(chrono::Utc::now());
+                device.last_lan_device_update = now;
+                device.last_lan_device_status_update = now;
+                device.set_video_mode(false);
+            }
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            let state_topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+            let error = dream_view_command(&state, TV_BACKLIGHT_ID, "ON")
+                .await
+                .expect_err("there is no route for the frame");
+
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("Govee account"),
+                "session {with_session}, entry {with_entry}: {message}"
+            );
+            assert_eq!(
+                state
+                    .device_by_id(TV_BACKLIGHT_ID)
+                    .await
+                    .and_then(|d| d.video_mode()),
+                Some(false),
+                "the record must stay as it was"
+            );
+            assert!(
+                payloads_on(&ha, &state_topic, Duration::from_millis(500))
+                    .await
+                    .is_empty(),
+                "nothing may be published"
+            );
+            assert!(
+                payloads_on(&iot, &topic, Duration::from_millis(100))
+                    .await
+                    .is_empty(),
+                "nothing may be sent over IoT"
+            );
+            let mut datagram = [0u8; 2048];
+            let heard = tokio::time::timeout(
+                Duration::from_millis(500),
+                device_lan.recv_from(&mut datagram),
+            )
+            .await;
+            assert!(heard.is_err(), "nothing may be sent over the LAN");
         }
     }
 
@@ -3038,10 +3227,10 @@ mod tests {
         );
     }
 
-    /// Switching on went over AWS IoT because the LAN record had gone quiet,
-    /// so switching off has to as well: the generic colour and power setters
-    /// try a LAN record first and give up when it does not answer, which
-    /// would leave camera sync running and the latch on.
+    /// Switching on goes over AWS IoT, and with a LAN record that has gone
+    /// quiet switching off has to as well: the generic colour and power
+    /// setters try a LAN record first and give up when it does not answer,
+    /// which would leave camera sync running and the latch on.
     #[tokio::test]
     async fn leaving_video_mode_uses_iot_when_the_lan_record_is_stale() {
         use crate::platform_api::test::{capture_server, live_path_guard};
@@ -3215,9 +3404,10 @@ mod tests {
 
     /// A colour or colour temperature sent over the Platform API is not in
     /// the stored state until the bridge polls five seconds later, and it
-    /// powers the light on. Leaving video mode right after must write that
-    /// colour back, not the older reported one, and must not switch off a
-    /// light the colour write has just switched on.
+    /// powers the light on. Dream View switched on and off again right after
+    /// must write that colour back, not the older reported one, and must not
+    /// switch off a light the colour write has just switched on. (A colour
+    /// write ends video mode, so the switch-on comes after it here.)
     #[tokio::test]
     async fn leaving_video_mode_restores_a_colour_the_device_has_not_reported() {
         use crate::platform_api::test::{capture_server, live_path_guard};
@@ -3226,10 +3416,6 @@ mod tests {
         let (base_url, captured) = capture_server();
         for temperature in [false, true] {
             let state = tv_backlight_on_platform(&base_url, Some(false)).await;
-            state
-                .device_mut("H605C", TV_BACKLIGHT_ID)
-                .await
-                .set_video_mode(true);
             let device = state
                 .device_by_id(TV_BACKLIGHT_ID)
                 .await
@@ -3242,6 +3428,10 @@ mod tests {
                 state.device_set_color_rgb(&device, 0, 0, 255).await
             }
             .expect("the colour write succeeds");
+            state
+                .device_mut("H605C", TV_BACKLIGHT_ID)
+                .await
+                .set_video_mode(true);
             let device = state
                 .device_by_id(TV_BACKLIGHT_ID)
                 .await
@@ -3482,5 +3672,243 @@ mod tests {
                 "latch {latch:?}"
             );
         }
+    }
+
+    /// A model that is not the H605C may advertise the toggle without
+    /// having a camera. It keeps the cloud call: ON and OFF send the two
+    /// Platform toggle requests and nothing else, and the switch keeps
+    /// the state handling it always had: nothing published for an empty
+    /// state (no reset), and a numeric cloud state forwarded.
+    #[tokio::test]
+    async fn an_unlisted_model_keeps_the_cloud_toggle_and_its_switch_state() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, platform) = capture_server();
+        let info: crate::platform_api::HttpDeviceInfo = serde_json::from_value(serde_json::json!({
+            "sku": "H6199",
+            "device": TV_BACKLIGHT_ID,
+            "deviceName": "Camera Backlight",
+            "type": "devices.types.light",
+            "capabilities": [{
+                "type": "devices.capabilities.toggle",
+                "instance": "dreamViewToggle",
+                "parameters": {
+                    "dataType": "ENUM",
+                    "options": [{"name": "on", "value": 1}, {"name": "off", "value": 0}]
+                }
+            }]
+        }))
+        .expect("the unlisted model's metadata parses");
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .set_platform_client(crate::platform_api::GoveeApiClient::new_for_test(
+                "test-key", &base_url,
+            ))
+            .await;
+        state
+            .device_mut("H6199", TV_BACKLIGHT_ID)
+            .await
+            .set_http_device_info(info.clone());
+        let before = platform.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        dream_view_command(&state, TV_BACKLIGHT_ID, "ON")
+            .await
+            .expect("ON reaches the Platform API");
+        dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+            .await
+            .expect("OFF reaches the Platform API");
+
+        assert_eq!(
+            platform_controls_after(&platform, before),
+            [
+                ("dreamViewToggle".to_string(), serde_json::json!(1)),
+                ("dreamViewToggle".to_string(), serde_json::json!(0)),
+            ]
+        );
+        assert_eq!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .and_then(|d| d.video_mode()),
+            None,
+            "the bridge keeps no latch for a model it does not drive itself"
+        );
+
+        // The switch's state: an empty state publishes nothing, so no reset
+        // either; a numeric state the cloud reports is forwarded.
+        let (port, captured) = spawn_capturing_broker();
+        let client = client_connected_to(port).await;
+        let device = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .expect("device is in the state map");
+        let switch =
+            crate::hass_mqtt::switch::CapabilitySwitch::new(&device, &state, &info.capabilities[0])
+                .await
+                .expect("the capability builds a switch");
+        let topic = switch_instance_state_topic(&device, "dreamViewToggle");
+
+        switch
+            .notify_state(&client)
+            .await
+            .expect("an empty state is not an error");
+        assert!(
+            payloads_on(&captured, &topic, Duration::from_millis(500))
+                .await
+                .is_empty(),
+            "an unknown state must not be published as a reset"
+        );
+
+        state
+            .device_mut("H6199", TV_BACKLIGHT_ID)
+            .await
+            .set_http_device_state(
+                serde_json::from_value(serde_json::json!({
+                    "sku": "H6199",
+                    "device": TV_BACKLIGHT_ID,
+                    "capabilities": [{
+                        "type": "devices.capabilities.toggle",
+                        "instance": "dreamViewToggle",
+                        "state": {"value": 1}
+                    }]
+                }))
+                .expect("the cloud state parses"),
+            );
+        let device = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .expect("device is in the state map");
+        let switch =
+            crate::hass_mqtt::switch::CapabilitySwitch::new(&device, &state, &info.capabilities[0])
+                .await
+                .expect("the capability builds a switch");
+        switch
+            .notify_state(&client)
+            .await
+            .expect("the state publish succeeds");
+        assert_eq!(
+            payloads_on(&captured, &topic, Duration::from_secs(3)).await,
+            ["ON"]
+        );
+    }
+
+    /// A switch-off for a device the bridge has recorded as out of video
+    /// mode sends nothing: writing the colour would wake a dark strip and
+    /// wipe a running scene. That holds for a light that is off, for one
+    /// that is on with a scene, and for one whose power is unknown.
+    #[tokio::test]
+    async fn switching_dream_view_off_when_it_is_recorded_off_sends_nothing() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, platform) = capture_server();
+
+        for (powered_on, scene) in [
+            (Some(false), None),
+            (Some(true), Some("Aurora")),
+            (None, None),
+        ] {
+            let state = tv_backlight_on_platform(&base_url, powered_on).await;
+            {
+                let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+                device.set_active_scene(scene);
+                device.set_video_mode(false);
+            }
+            let before = platform.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+            dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+                .await
+                .expect("an OFF for a switch that is already off is not an error");
+
+            assert!(
+                platform_controls_after(&platform, before).is_empty(),
+                "light powered on {powered_on:?}, scene {scene:?}"
+            );
+            let device = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .expect("device is in the state map");
+            assert_eq!(device.video_mode(), Some(false));
+            assert_eq!(device.active_scene_name(), scene);
+        }
+    }
+
+    /// With the record on or unknown the exit is sent: the colour goes back,
+    /// and a light that was off is switched off again, in that order.
+    #[tokio::test]
+    async fn switching_dream_view_off_from_an_unknown_record_sends_colour_then_power_off() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, platform) = capture_server();
+
+        for record in [None, Some(true)] {
+            let state = tv_backlight_on_platform(&base_url, Some(false)).await;
+            if let Some(on) = record {
+                state
+                    .device_mut("H605C", TV_BACKLIGHT_ID)
+                    .await
+                    .set_video_mode(on);
+            }
+            let before = platform.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+            dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+                .await
+                .expect("the exit is sent");
+
+            assert_eq!(
+                platform_controls_after(&platform, before),
+                [
+                    ("colorRgb".to_string(), serde_json::json!(0xff0000)),
+                    ("powerSwitch".to_string(), serde_json::json!(0)),
+                ],
+                "record {record:?}"
+            );
+            assert_eq!(
+                state
+                    .device_by_id(TV_BACKLIGHT_ID)
+                    .await
+                    .and_then(|d| d.video_mode()),
+                Some(false),
+                "record {record:?}"
+            );
+        }
+    }
+
+    /// The colour write also publishes the state, and that can fail after
+    /// the colour has reached the strip: here Home Assistant's broker is not
+    /// connected. The power-off of a light that was off is still sent, after
+    /// the colour, and the error is still reported.
+    #[tokio::test]
+    async fn the_power_off_is_still_sent_when_the_state_publish_fails() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, platform) = capture_server();
+        let state = tv_backlight_on_platform(&base_url, Some(false)).await;
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_video_mode(true);
+        state
+            .set_hass_client(HassClient {
+                client: Client::with_auto_id().expect("mosquitto client"),
+                discovery: Arc::default(),
+            })
+            .await;
+        let before = platform.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        let result = dream_view_command(&state, TV_BACKLIGHT_ID, "OFF").await;
+
+        assert_eq!(
+            platform_controls_after(&platform, before),
+            [
+                ("colorRgb".to_string(), serde_json::json!(0xff0000)),
+                ("powerSwitch".to_string(), serde_json::json!(0)),
+            ],
+            "the power-off must follow the colour"
+        );
+        assert!(result.is_err(), "the failed publish must be reported");
     }
 }

@@ -9,6 +9,7 @@ use crate::service::hass::{
     availability_topic, camel_case_to_space_separated, switch_instance_state_topic, topic_safe_id,
     HassClient,
 };
+use crate::service::quirks::dream_view_over_ptreal;
 use crate::service::state::StateHandle;
 use async_trait::async_trait;
 use serde::Serialize;
@@ -126,10 +127,12 @@ impl EntityInstance for CapabilitySwitch {
             return Ok(());
         }
 
-        if self.instance_name == "dreamViewToggle" {
+        if self.instance_name == "dreamViewToggle" && dream_view_over_ptreal(&device.sku) {
             // Govee reports nothing for this toggle (empty Platform state,
             // unchanged IoT colour and mode), so the bridge's own latch from
             // the ptReal video-mode path is the state; unknown until used.
+            // Models that keep the cloud call fall through to the state the
+            // Platform API reports.
             client
                 .publish(
                     &self.switch.state_topic,
