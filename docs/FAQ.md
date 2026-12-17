@@ -6,9 +6,9 @@ When Govee2MQTT starts, it creates a special device called **"Govee to MQTT"**
 in Home Assistant (under the MQTT integration in Settings → Devices & Services).
 This is the bridge itself — not one of your Govee devices. It contains:
 
-- A **"Purge Caches"** button — forces Govee2MQTT to re-fetch device data from Govee's servers. Use this after adding new Tap-to-Run shortcuts or if devices seem stale.
+- A **"Purge Caches"** button — forces Govee2MQTT to re-fetch device data from Govee's servers. Use this after adding new Tap-to-Run shortcuts or if devices seem stale. It also drops the saved Govee login, so the bridge signs in again right away. On accounts with two-factor login, Govee can refuse that sign-in until you enter a code; the bridge then asks Govee to email one, which makes any earlier code invalid. If an email arrives, put the newest code in `govee_2fa_code` and restart (steps 2 and 3 of the [2FA steps](CONFIG.md#two-factor-authentication-2fa)), and don't press Purge Caches again until the bridge has restarted with it. Tap-to-Run scenes can't load until five minutes after the failed sign-in; if a new shortcut is still missing after your restart, restart again once those five minutes have passed.
 - A **"Version"** sensor — shows which version of Govee2MQTT is running.
-- **Tap-to-Run** scenes — if you've set up shortcuts in the Govee Home app, they appear here as Scene entities. Tap-to-Run uses the Govee account login (email and password). If Govee's login fails, the scenes you already had stay available. If you press Purge Caches while the login is failing, the scenes stop working until Govee's login works again: they may stay listed, but pressing one does nothing and the add-on log shows the login error. Once the login works, press Purge Caches again, which retries straight away, or wait five minutes and restart the bridge or Home Assistant.
+- **Tap-to-Run** scenes — if you've set up shortcuts in the Govee Home app, they appear here as Scene entities. Tap-to-Run uses the Govee account login (email and password). If Govee's login fails while the bridge is running, the scenes you already had keep working. If you press Purge Caches while the login is failing, the scenes stop working until the login works again: they may stay listed, but pressing one does nothing, and the add-on log shows the failure. A failed attempt is retried at most once every five minutes. Once the login works, listed scenes work again after those five minutes; to bring back scenes that are missing, restart Home Assistant or the bridge after that.
 
 ## What is MQTT?
 
@@ -44,7 +44,8 @@ in Home Assistant:
 1. Open the **Govee Home** app and create a **Tap-to-Run** shortcut or a
    saved **Snapshot** that activates the desired video effect.
 2. In Home Assistant, go to the **"Govee to MQTT"** device in the MQTT
-   integration and click **"Purge Caches"**.
+   integration and click **"Purge Caches"**. On an account with two-factor
+   login, read the Purge Caches note above first.
 
 After purging:
 * **Tap-to-Run** shortcuts appear as Scene entities in Home Assistant.
@@ -58,7 +59,8 @@ via MQTT. To troubleshoot:
 1. Check the **Home Assistant logs** for entries mentioning `gv2mqtt` or
    `mqtt` — these often explain the root cause.
 2. Try deleting the affected device(s) from the MQTT integration, then
-   clicking **"Purge Caches"** on the "Govee to MQTT" device.
+   clicking **"Purge Caches"** on the "Govee to MQTT" device. On an account
+   with two-factor login, read the Purge Caches note above first.
 
 If the issue persists, please [file an issue](https://github.com/wez/govee2mqtt/issues)
 with the relevant log entries.
