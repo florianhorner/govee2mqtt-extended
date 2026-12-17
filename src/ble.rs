@@ -576,6 +576,25 @@ fn finish(mut data: Vec<u8>) -> Vec<u8> {
     data
 }
 
+/// Video ("DreamView" / camera sync) mode for TV backlights, as the
+/// BLE-style frame `33 05 00 <screen> <style> <saturation>`: `screen` 1 =
+/// whole screen, 0 = part of it; `style` 0 = movie, 1 = game; `saturation`
+/// 0-100. Reverse-engineered on the H6199 (Obi2000/Govee-H6199-Reverse-
+/// Engineering) and also used by lasswellt/govee-homeassistant#187. On an
+/// H605C over AWS IoT `ptReal` the frame put the strip dark on a black
+/// screen, and a colour write lit it again. There is no video-off opcode:
+/// any colour, temperature or scene write leaves the mode.
+pub fn video_mode_command(whole_screen: bool, game_style: bool, saturation: u8) -> Base64HexBytes {
+    Base64HexBytes(HexBytes(finish(vec![
+        0x33,
+        0x05,
+        0x00,
+        u8::from(whole_screen),
+        u8::from(game_style),
+        saturation.min(100),
+    ])))
+}
+
 impl DecodePacketParam for bool {
     fn decode_param<'a>(&mut self, data: &'a [u8]) -> anyhow::Result<&'a [u8]> {
         let mut byte = 0u8;
@@ -797,5 +816,39 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
         let encoded = Base64HexBytes::encode_for_sku("Generic:Light", &command).unwrap();
         // Three 20-byte frames, base64() splits them per frame for ptReal
         assert_eq!(encoded.base64().len(), 3);
+    }
+
+    mod video_mode {
+        use super::*;
+
+        /// `33 05 00 01 00 64` = whole screen, movie style, full saturation,
+        /// the frame used in lasswellt/govee-homeassistant#187; XOR checksum
+        /// 0x53.
+        #[test]
+        fn whole_screen_movie_full_saturation() {
+            assert_eq!(
+                video_mode_command(true, false, 100).base64(),
+                vec!["MwUAAQBkAAAAAAAAAAAAAAAAAFM=".to_string()]
+            );
+        }
+
+        #[test]
+        fn saturation_is_clamped_to_100() {
+            assert_eq!(
+                video_mode_command(true, false, 255).base64(),
+                video_mode_command(true, false, 100).base64()
+            );
+        }
+
+        #[test]
+        fn part_screen_game_style() {
+            let expected = [
+                0x33, 0x05, 0x00, 0x00, 0x01, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05,
+            ];
+            assert_eq!(
+                video_mode_command(false, true, 50).base64(),
+                vec![data_encoding::BASE64.encode(&expected)]
+            );
+        }
     }
 }

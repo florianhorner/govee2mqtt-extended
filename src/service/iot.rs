@@ -18,6 +18,14 @@ pub struct IotClient {
     client: mosquitto_rs::Client,
 }
 
+#[cfg(test)]
+impl IotClient {
+    /// An IoT client over a broker the test controls.
+    pub(crate) fn from_client(client: mosquitto_rs::Client) -> Self {
+        Self { client }
+    }
+}
+
 impl IotClient {
     pub fn is_device_compatible(&self, device: &DeviceEntry) -> bool {
         device.device_ext.device_settings.topic.is_some()
@@ -460,6 +468,18 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
     if let Some(on_off) = packet.state.on_off {
         state.on = on_off != 0;
     }
+
+    // `set_iot_device_status` re-stamps every packet, including ones whose
+    // merge only carries the cached power or colour forward. Note when the
+    // packet itself observed them.
+    let carries_color =
+        packet.state.color.is_some() || packet.state.color_temperature_kelvin.is_some();
+    if carries_color || packet.state.on_off.is_some() || packet.state.brightness.is_some() {
+        device.last_iot_power_update = Some(Utc::now());
+    }
+    if carries_color {
+        device.last_iot_color_update = Some(Utc::now());
+    }
     device.set_iot_device_status(state);
 }
 
@@ -649,5 +669,47 @@ mod test {
         let state = device.device_state().expect("device state");
         assert_eq!(state.mode, Some(5));
         assert_eq!(state.mode_updated, Some(observed));
+    }
+
+    /// A packet that carries no power (here: mode only) re-stamps the status
+    /// time while the merge carries the cached `on` forward. That must not
+    /// look like a newer report of power than a command the bridge sent
+    /// after the last real one; a packet that does carry power still wins.
+    #[test]
+    fn a_packet_without_power_does_not_hide_a_pending_power_command() {
+        let mut device = Device::new("H605C", "30:F2:AA:BB:CC:DD:EE:FF");
+        let packet = |state: &str| -> Packet {
+            serde_json::from_str(&format!(
+                r#"{{"sku":"H605C","device":"30:F2:AA:BB:CC:DD:EE:FF","cmd":"status",
+                    "state":{state}}}"#
+            ))
+            .unwrap()
+        };
+
+        merge_iot_packet(
+            &mut device,
+            "H605C",
+            &packet(r#"{"onOff":1,"brightness":50}"#),
+        );
+        device.set_power_command(false);
+        merge_iot_packet(&mut device, "H605C", &packet(r#"{"mode":5}"#));
+
+        assert_eq!(
+            device.device_state().map(|state| state.on),
+            Some(true),
+            "the carried-forward state still reads on"
+        );
+        assert_eq!(
+            device.is_powered_off(),
+            Some(true),
+            "a packet without power must not drop the pending power-off"
+        );
+
+        merge_iot_packet(&mut device, "H605C", &packet(r#"{"onOff":1}"#));
+        assert_eq!(
+            device.is_powered_off(),
+            Some(false),
+            "a report of power after the command wins"
+        );
     }
 }
