@@ -1,0 +1,274 @@
+== undoc dump-devices - local checks 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 107e8b9 (tree 84923ab4f10a).
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 364 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.52s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 365 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.50s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test undoc_api::test::device_list_redaction_does_not_mangle_scalar_strings ... ok
+test undoc_api::test::device_list_redaction_reaches_embedded_json_and_keeps_unknown_fields ... ok
+
+== re-run after the review fixes 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 0f63ebf.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 367 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.26s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 368 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.39s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new tests (cargo test --all, default features) ==
+test undoc_api::test::device_list_redaction_withholds_embedded_json_that_does_not_parse ... ok
+test undoc_api::test::device_list_redaction_reaches_embedded_json_inside_arrays ... ok
+test undoc_api::test::device_list_redaction_covers_wifi_name_and_mac_addresses ... ok
+
+== the same tests against the tree without the fix ==
+$ cargo test --all -- device_list_redaction
+test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 362 filtered out
+(withholds_embedded_json_that_does_not_parse: the topic printed verbatim;
+covers_wifi_name_and_mac_addresses: the Wi-Fi name printed verbatim;
+reaches_embedded_json_inside_arrays: the array element was left as a string)
+
+== re-run after redacting device ids and BLE names 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 0ed86ff.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 368 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.43s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 369 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.42s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test undoc_api::test::device_list_redaction_replaces_device_ids_and_ble_names_with_stable_placeholders ... ok
+test undoc_api::test::device_list_redaction_covers_wifi_name_and_mac_addresses ... ok
+(the second no longer expects the device id to stay in; the first covers it)
+
+== the new test against the tree without the fix ==
+The tree of commit d8df060 with the test changes of 0ed86ff and not its source change.
+$ cargo test --all -- device_list_redaction
+test undoc_api::test::device_list_redaction_replaces_device_ids_and_ble_names_with_stable_placeholders ... FAILED
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 362 filtered out
+(the device id 47:13:CF:00:00:00:00:25 printed verbatim, with the BLE name next to it)
+
+== re-run after redacting the numeric deviceId 2026-12-04 ==
+Run in a rust:latest container against the tree of commit 629f55d.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 369 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.28s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 370 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.39s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new test (cargo test --all, default features) ==
+test undoc_api::test::device_list_redaction_replaces_the_numeric_device_id ... ok
+
+== the new test against the tree without the fix ==
+The tree of commit 629f55d with the source change of that commit reverted and its test kept.
+$ cargo test --all -- device_list_redaction
+test undoc_api::test::device_list_redaction_replaces_the_numeric_device_id ... FAILED
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 362 filtered out
+(the numeric deviceId 10000001 printed verbatim, both in the entry and in its deviceSettings copy)
+
+== re-run after blanking names and room ids 2026-12-14 ==
+Run in a rust:latest container against the tree of commit 603a528, which includes the merge of main.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 482 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.77s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 483 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.68s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== the dump-devices tests (cargo test --all, default features) ==
+test undoc_api::test::device_list_dump_of_the_samples_has_no_names_and_no_room_ids ... ok
+test undoc_api::test::device_list_dump_reports_when_no_device_has_the_sku ... ok
+test undoc_api::test::device_list_dump_with_a_sku_keeps_only_that_model_and_numbers_from_one ... ok
+test undoc_api::test::device_list_redaction_covers_wifi_name_and_mac_addresses ... ok
+test undoc_api::test::device_list_redaction_does_not_mangle_scalar_strings ... ok
+test undoc_api::test::device_list_redaction_reaches_embedded_json_and_keeps_unknown_fields ... ok
+test undoc_api::test::device_list_redaction_reaches_embedded_json_inside_arrays ... ok
+test undoc_api::test::device_list_redaction_replaces_device_ids_and_ble_names_with_stable_placeholders ... ok
+test undoc_api::test::device_list_redaction_replaces_names_with_numbered_placeholders ... ok
+test undoc_api::test::device_list_redaction_replaces_room_ids_and_keeps_zero_empty_and_missing ... ok
+test undoc_api::test::device_list_redaction_replaces_the_numeric_device_id ... ok
+test undoc_api::test::device_list_redaction_withholds_embedded_json_that_does_not_parse ... ok
+
+== the tests against the tree without the name and room blanking ==
+The tree of commit 603a528 with the two branches that blank `groupId` and the name keys taken out of the redaction, and the tests kept.
+$ cargo test --all -- device_list_
+test undoc_api::test::device_list_dump_of_the_samples_has_no_names_and_no_room_ids ... FAILED
+test undoc_api::test::device_list_redaction_replaces_names_with_numbered_placeholders ... FAILED
+test undoc_api::test::device_list_redaction_replaces_device_ids_and_ble_names_with_stable_placeholders ... FAILED
+test undoc_api::test::device_list_redaction_replaces_room_ids_and_keeps_zero_empty_and_missing ... FAILED
+test result: FAILED. 12 passed; 4 failed; 0 ignored; 0 measured; 466 filtered out
+
+== the --sku test against the tree that filters after redacting ==
+The tree of commit 603a528 with the SKU filter moved behind the redaction, and the tests kept.
+$ cargo test --all -- device_list_
+test undoc_api::test::device_list_dump_with_a_sku_keeps_only_that_model_and_numbers_from_one ... FAILED
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 466 filtered out
+(the 23 H5080 device ids were numbered 4, 8, 15, 19, 22 ... 121, 131 by their place in the whole account, not 1 to 23)
+
+== the command without an account (the binary of commit 603a528) ==
+$ govee undoc dump-devices --sku h7180
+exit=1
+stdout bytes: 0
+stderr:
+Names, rooms, ids and network details are blanked. Fields this tool does not know pass through unchanged, so read the output before posting it.
+Error: Please specify the govee account email either via the --govee-email parameter or by setting $GOVEE_EMAIL
+(the warning is printed first, on stderr, and stdout stays empty)
+
+== re-run after requiring a devices array 2026-12-14 ==
+Run in a rust:latest container against the tree of commit 1cc8607.
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 483 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.51s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 484 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.49s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new test (cargo test --all, default features) ==
+test undoc_api::test::raw_device_list_needs_a_devices_array_which_may_be_empty ... ok
+
+== the new test against the tree that passes every body ==
+The tree of commit 1cc8607 with the devices-array check taken out, and the test kept.
+$ cargo test --all -- raw_device_list_needs
+test undoc_api::test::raw_device_list_needs_a_devices_array_which_may_be_empty ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out
+(the body {"status": 200, "message": "ok"} was accepted)
+
+== the room check against a redaction that gives every room the same placeholder ==
+The tree of commit 4aee0d4 and the tree of commit 1cc8607, each with the room numbering changed so that every room gets number 1.
+$ cargo test --all -- device_list_dump_of_the_samples
+commit 4aee0d4: test result: ok. 1 passed; 0 failed (the old check counted entries keyed by the raw room id and did not see it)
+commit 1cc8607: test undoc_api::test::device_list_dump_of_the_samples_has_no_names_and_no_room_ids ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out
+(undoc-device-list.json: two rooms share a placeholder, left: 1, right: 3)
