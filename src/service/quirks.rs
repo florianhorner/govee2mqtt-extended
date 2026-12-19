@@ -372,6 +372,18 @@ pub fn resolve_quirk(sku: &str) -> Option<&'static Quirk> {
     QUIRKS.get(sku)
 }
 
+/// Whether the bridge drives this model's Dream View Toggle itself, as a
+/// video-mode frame over `ptReal` (see `State::device_set_video_mode`),
+/// instead of sending the toggle to the Platform API. Govee's cloud answers
+/// the toggle with `400 The device does not has DreamView` on the H605C
+/// although the device advertises it. Other models may advertise the toggle
+/// without a camera, so they keep the cloud call and the switch state the
+/// Platform API reports. A second model is one more SKU here once someone
+/// reports the same 400.
+pub fn dream_view_over_ptreal(sku: &str) -> bool {
+    matches!(sku, "H605C")
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -409,5 +421,16 @@ mod test {
         assert!(!quirk.ble_only);
         assert!(!quirk.iot_api_supported);
         assert!(quirk.show_as_preset_buttons.is_none());
+    }
+
+    #[test]
+    fn only_the_h605c_drives_dream_view_over_ptreal() {
+        assert!(dream_view_over_ptreal("H605C"));
+        for sku in ["H6199", "H605B", "H605c", "H60B0", ""] {
+            assert!(!dream_view_over_ptreal(sku), "{sku}");
+        }
+        // The route is not a quirk entry: that would change how the H605C's
+        // colour and LAN support are derived.
+        assert!(resolve_quirk("H605C").is_none());
     }
 }

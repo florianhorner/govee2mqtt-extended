@@ -50,6 +50,44 @@ After purging:
 * **Tap-to-Run** shortcuts appear as Scene entities in Home Assistant.
 * **Snapshots** appear in the Effects list on the device itself.
 
+### TV backlights with a camera (video / "DreamView" mode)
+
+A TV backlight that advertises the `dreamViewToggle` capability gets a
+**Dream View Toggle** switch. For most models the bridge sends the toggle to
+the Platform API, as it does for any other toggle, and shows the state the
+Platform API reports.
+
+The **H605C** is the exception. Govee's cloud answers the toggle on it with
+`400 The device does not has DreamView`, so for that model the bridge drives
+the camera sync itself:
+
+* Switching **on** sends the video-mode frame (`33 05 00 01 00 64`: whole
+  screen, movie style, full saturation) as a `ptReal` command through the AWS
+  IoT session. That needs the Govee account login (`GOVEE_EMAIL` and
+  `GOVEE_PASSWORD`). Without the login, or when the account has no entry for
+  the device, the command fails with an error and nothing is sent. The frame
+  does not go over the LAN even when the device answers there: nobody has
+  seen it work that way, and a LAN command gets no reply, so a strip that
+  ignored it would still show the switch as on.
+* Switching **off** writes the last known colour back, because the protocol
+  has no video-off opcode, and switches the light off again if it was off.
+  It uses whichever route the device's colour commands use (LAN, AWS IoT or
+  the Platform API), so it can still send a colour even if switching on
+  failed. When the bridge already has Dream View recorded as off, the
+  command is ignored.
+* The switch shows what the bridge last commanded, not something the device
+  confirmed (Govee reports nothing for it). It reads *unknown* until the
+  bridge has sent one.
+* After a bridge restart the record is unknown, so switching off writes the
+  colour: it may briefly light a strip that was off, or leave it on when the
+  bridge does not know its power state.
+* A sync started in the Govee app is not reflected in the switch, and any
+  colour, colour temperature or scene command ends the sync and turns the
+  switch off.
+* A brightness or scene command that switches a light on, followed at once by
+  Dream View on and off, can switch the light off again. That timing limit is
+  tracked in #79.
+
 ## My devices appear greyed out / unavailable in Home Assistant
 
 This usually means Home Assistant had trouble registering the device entity
