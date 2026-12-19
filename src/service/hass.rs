@@ -2575,10 +2575,10 @@ mod tests {
         client
     }
 
-    /// The LAN discovery record of the TV backlight at `ip`.
-    fn tv_backlight_lan_record(ip: &str) -> crate::lan_api::LanDevice {
+    /// Point the TV backlight at the socket that checks for unexpected LAN traffic.
+    fn tv_backlight_lan_record(socket: &tokio::net::UdpSocket) -> crate::lan_api::LanDevice {
         crate::lan_api::LanDevice {
-            ip: ip.parse().expect("loopback address"),
+            ip: socket.local_addr().expect("device socket address").ip(),
             device: TV_BACKLIGHT_ID.to_string(),
             sku: "H605C".to_string(),
             ble_version_hard: String::new(),
@@ -2733,11 +2733,7 @@ mod tests {
     /// nothing goes to the device's LAN address.
     #[tokio::test]
     async fn video_mode_on_sends_nothing_over_the_lan() {
-        // The LAN record points at a loopback address of its own, where this
-        // test is the only listener on the device command port.
-        let device_lan = tokio::net::UdpSocket::bind("127.0.0.77:4003")
-            .await
-            .expect("listen where the device's LAN record points");
+        let (_port, device_lan) = crate::lan_api::bind_loopback_device().await;
         let entry = tv_backlight_undoc_entry();
         let topic = entry
             .device_topic()
@@ -2752,7 +2748,7 @@ mod tests {
             .await;
         {
             let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
-            device.set_lan_device(tv_backlight_lan_record("127.0.0.77"));
+            device.set_lan_device(tv_backlight_lan_record(&device_lan));
             device.set_undoc_device_info(entry, None);
             let now = Some(chrono::Utc::now());
             device.last_lan_device_update = now;
@@ -2784,9 +2780,7 @@ mod tests {
     /// the record as it was and publishes nothing.
     #[tokio::test]
     async fn video_mode_on_without_a_session_errors_and_changes_nothing() {
-        let device_lan = tokio::net::UdpSocket::bind("127.0.0.78:4003")
-            .await
-            .expect("listen where the device's LAN record points");
+        let (_port, device_lan) = crate::lan_api::bind_loopback_device().await;
         let entry = tv_backlight_undoc_entry();
         let topic = entry
             .device_topic()
@@ -2810,7 +2804,7 @@ mod tests {
             }
             {
                 let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
-                device.set_lan_device(tv_backlight_lan_record("127.0.0.78"));
+                device.set_lan_device(tv_backlight_lan_record(&device_lan));
                 if with_entry {
                     device.set_undoc_device_info(entry.clone(), None);
                 }
