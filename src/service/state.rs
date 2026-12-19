@@ -357,6 +357,16 @@ impl State {
         device: &LanDevice,
         acceptor: F,
     ) -> anyhow::Result<()> {
+        self.read_lan_status(device, acceptor).await?;
+        self.notify_of_state_change(&device.device).await
+    }
+
+    /// Keep the latest status even when it does not yet match the command.
+    async fn read_lan_status<F: Fn(&LanDeviceStatus) -> bool>(
+        self: &Arc<Self>,
+        device: &LanDevice,
+        acceptor: F,
+    ) -> anyhow::Result<bool> {
         match self.get_lan_client().await {
             Some(client) => {
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -367,12 +377,11 @@ impl State {
                         .await
                         .set_lan_device_status(status);
                     if accepted {
-                        break;
+                        return Ok(true);
                     }
                     sleep(Duration::from_millis(100)).await;
                 }
-                self.notify_of_state_change(&device.device).await?;
-                Ok(())
+                Ok(false)
             }
             None => anyhow::bail!("LAN control unavailable: no LAN client connected"),
         }
@@ -1213,7 +1222,7 @@ impl State {
         } else {
             None
         };
-        let target = without_lan.as_ref().unwrap_or(device);
+        let target = without_lan.as_ref().unwrap_or(current);
 
         let colour_written: anyhow::Result<()> = async {
             if let Some((iot, info)) = &stand_in {
@@ -1227,9 +1236,28 @@ impl State {
                             .await?;
                     }
                 }
-                self.device_mut(&device.sku, &device.id)
-                    .await
-                    .set_active_scene(None);
+            } else if let Some(lan) = &target.lan_device {
+                // A UDP send can succeed with nobody listening. The normal
+                // colour setters clear video mode before polling, which would
+                // make the next OFF a no-op if the device did not answer.
+                match restore {
+                    PendingColor::Kelvin(kelvin) => {
+                        lan.send_color_temperature_kelvin(kelvin).await?
+                    }
+                    PendingColor::Rgb(color) => lan.send_color_rgb(color).await?,
+                }
+                let matched = self
+                    .read_lan_status(lan, |status| match restore {
+                        PendingColor::Kelvin(kelvin) => status.color_temperature_kelvin == kelvin,
+                        PendingColor::Rgb(color) => {
+                            status.color == color && status.color_temperature_kelvin == 0
+                        }
+                    })
+                    .await?;
+                anyhow::ensure!(
+                    matched,
+                    "LAN colour did not match when leaving video mode on {device}"
+                );
             } else {
                 match restore {
                     PendingColor::Kelvin(kelvin) => {
@@ -1245,9 +1273,9 @@ impl State {
         }
         .await;
         if colour_written.is_ok() {
-            self.device_mut(&device.sku, &device.id)
-                .await
-                .set_video_mode(false);
+            let mut stored = self.device_mut(&device.sku, &device.id).await;
+            stored.set_active_scene(None);
+            stored.set_video_mode(false);
         }
 
         let restored_power = if !was_powered_off {

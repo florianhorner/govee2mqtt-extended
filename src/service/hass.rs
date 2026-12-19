@@ -3870,6 +3870,81 @@ mod tests {
         }
     }
 
+    /// A LAN write can leave the bridge without a status reply. Once the
+    /// LAN record ages out, a second OFF must still reach a usable route.
+    #[tokio::test]
+    async fn dream_view_off_can_retry_after_a_failed_lan_read() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let (_port, socket) = crate::lan_api::bind_loopback_device().await;
+        let (client, _scan) = crate::lan_api::Client::new(crate::lan_api::DiscoOptions {
+            enable_multicast: false,
+            query_policy: crate::lan_api::LanQueryPolicy {
+                attempts: 1,
+                initial_backoff: Duration::from_millis(50),
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let _serialized = live_path_guard();
+        let (base_url, captured) = capture_server();
+        let state = tv_backlight_on_platform(&base_url, Some(false)).await;
+        state.set_lan_client(client).await;
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            device.set_lan_device(tv_backlight_lan_record(&socket));
+            device.set_video_mode(true);
+        }
+        let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let error = dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+            .await
+            .expect_err("the LAN device did not reply");
+        assert!(
+            error.to_string().contains("timed out waiting for status"),
+            "{error:#}"
+        );
+        let mut buf = [0; 1024];
+        for expected in ["colorwc", "devStatus", "turn", "devStatus"] {
+            let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+                .await
+                .expect("the colour and power writes were both attempted")
+                .unwrap();
+            let packet: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
+            assert_eq!(packet["msg"]["cmd"], expected);
+            if expected == "turn" {
+                assert_eq!(packet["msg"]["data"]["value"], 0);
+            }
+        }
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            assert_eq!(device.video_mode(), Some(true));
+            device.last_lan_device_update =
+                Some(chrono::Utc::now() - chrono::Duration::minutes(30));
+        }
+        dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+            .await
+            .expect("retry with a usable Platform route");
+        dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+            .await
+            .expect("a second OFF after success does nothing");
+        assert_eq!(
+            platform_controls_after(&captured, before),
+            [
+                ("colorRgb".to_string(), serde_json::json!(0xff0000)),
+                ("powerSwitch".to_string(), serde_json::json!(0)),
+            ],
+        );
+        assert_eq!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .unwrap()
+                .video_mode(),
+            Some(false)
+        );
+    }
+
     /// The colour write also publishes the state, and that can fail after
     /// the colour has reached the strip: here Home Assistant's broker is not
     /// connected. The power-off of a light that was off is still sent, after
