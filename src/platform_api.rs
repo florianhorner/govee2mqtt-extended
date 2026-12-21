@@ -1160,11 +1160,97 @@ pub struct IntegerRange {
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct EnumOption {
+    #[serde(deserialize_with = "deserialize_option_name")]
     pub name: String,
     #[serde(default)]
     pub value: JsonValue,
     #[serde(flatten)]
     pub extras: HashMap<String, JsonValue>,
+}
+
+// H66A1 movieMode names may be translation maps instead of plain strings.
+// Keep the internal type unchanged so all existing callers and cache entries work.
+fn deserialize_option_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = JsonValue::deserialize(deserializer)?;
+    match value {
+        JsonValue::String(name) => Ok(name),
+        JsonValue::Object(names) => {
+            for key in ["key", "en"] {
+                if let Some(name) = names
+                    .get(key)
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(name.to_owned());
+                }
+            }
+            let mut keys: Vec<_> = names.keys().collect();
+            keys.sort();
+            keys.into_iter()
+                .find_map(|key| names[key].as_str().filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+                .ok_or_else(|| serde::de::Error::custom("option name has no non-empty translation"))
+        }
+        _ => Err(serde::de::Error::custom(
+            "option name must be text or a translation map",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod localized_option_name_tests {
+    use super::*;
+
+    #[test]
+    fn h66a1_localized_names_keep_values_and_plain_names() {
+        let option: EnumOption = serde_json::from_value(json!({
+            "name": {"de":"Spiel", "ja":"ゲーム", "en":"Game", "key":"Game"},
+            "value": 0
+        }))
+        .unwrap();
+        assert_eq!(option.name, "Game");
+        assert_eq!(option.value, json!(0));
+        let plain: EnumOption = serde_json::from_value(json!({"name":"Game", "value":0})).unwrap();
+        assert_eq!(
+            serde_json::to_value(option).unwrap(),
+            serde_json::to_value(plain).unwrap()
+        );
+    }
+
+    #[test]
+    fn h66a1_localized_names_have_stable_fallbacks() {
+        for (name, expected) in [
+            (json!({"de":"Spiel", "key":"Game"}), "Game"),
+            (json!({"fr":"Jeu", "de":"Spiel"}), "Spiel"),
+        ] {
+            let option: EnumOption =
+                serde_json::from_value(json!({"name":name,"value":0})).unwrap();
+            assert_eq!(option.name, expected);
+        }
+    }
+
+    #[test]
+    fn localized_names_prefer_key_over_en() {
+        let option: EnumOption = serde_json::from_value(json!({
+            "name": {"key":"on", "en":"On", "de":"An"},
+            "value": 1
+        }))
+        .unwrap();
+        assert_eq!(option.name, "on");
+    }
+
+    #[test]
+    fn h66a1_localized_names_reject_invalid_types() {
+        for name in [
+            json!(null),
+            json!(42),
+            json!([]),
+            json!({}),
+            json!({"en":42}),
+        ] {
+            assert!(serde_json::from_value::<EnumOption>(json!({"name":name,"value":0})).is_err());
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -1939,6 +2025,165 @@ pub(crate) mod test {
                 (format!("http://{addr}"), captured)
             })
             .clone()
+    }
+
+    /// The `movieMode` capability a real H66A1 TV Backlight 3 Pro reported in
+    /// issue 68, as posted there. Its option name is an object of
+    /// translations where every other fixture has plain text.
+    pub(crate) const H66A1_MOVIE_MODE: &str = r#"{
+  "type": "devices.capabilities.movie_setting",
+  "instance": "movieMode",
+  "parameters": {
+    "dataType": "STRUCT",
+    "fields": [{
+      "fieldName": "moveMode",
+      "dataType": "ENUM",
+      "options": [{
+        "name": {"de":"Spiel","ja":"ゲーム","en":"Game","it":"Gioco","fr":"Jeu","key":"Game","es":"Juego"},
+        "value": 0
+      }],
+      "required": true
+    }]
+  }
+}"#;
+
+    /// A device-list reply for an account with an H66A1. Only the
+    /// `movieMode` capability is real H66A1 data, and it goes out byte for
+    /// byte. The light controls around it are the H6052 fixture's, with
+    /// `movieMode` in the tenth place, where both reports of this failure
+    /// found it (`capabilities[9]`).
+    pub(crate) fn h66a1_device_list_body() -> String {
+        let list: JsonValue =
+            serde_json::from_str(include_str!("../test-data/list_devices_issue4.json")).unwrap();
+        let light = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|device| device["sku"] == "H6052")
+            .expect("fixture has the H6052 light");
+        let mut capabilities: Vec<String> = light["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cap| cap.to_string())
+            .collect();
+        capabilities.insert(9, H66A1_MOVIE_MODE.to_string());
+        format!(
+            r#"{{"code":200,"message":"success","data":[{{"sku":"H66A1","device":{device},"deviceName":"TV Backlight 3 Pro","type":"devices.types.light","capabilities":[{capabilities}]}}]}}"#,
+            device = light["device"],
+            capabilities = capabilities.join(",")
+        )
+    }
+
+    pub(crate) fn h66a1_device() -> HttpDeviceInfo {
+        let resp: GetDevicesResponse = from_json(h66a1_device_list_body()).unwrap();
+        resp.data.into_iter().next().unwrap()
+    }
+
+    fn h66a1_movie_mode_option(info: &HttpDeviceInfo) -> &EnumOption {
+        let cap = info
+            .capability_by_instance("movieMode")
+            .expect("movieMode is listed");
+        assert_eq!(
+            cap.kind,
+            DeviceCapabilityKind::Other("devices.capabilities.movie_setting".to_string())
+        );
+        let field = cap
+            .struct_field_by_name("moveMode")
+            .expect("the moveMode field");
+        assert!(field.required);
+        match &field.field_type {
+            DeviceParameters::Enum { options } => {
+                assert_eq!(options.len(), 1);
+                &options[0]
+            }
+            other => panic!("moveMode is not an ENUM: {other:?}"),
+        }
+    }
+
+    /// Issue 68: the reply is read by the same request and parse step the
+    /// bridge uses at startup, then written and read back the way the cache
+    /// does it.
+    #[tokio::test]
+    async fn h66a1_device_list_is_read_and_cached_with_a_plain_option_name() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(
+            h66a1_device_list_body().contains(H66A1_MOVIE_MODE),
+            "the posted capability is sent unchanged"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = h66a1_device_list_body();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let client = GoveeApiClient::new_for_test("key", url);
+        let resp: GetDevicesResponse = client
+            .get_request_with_json_response(client.endpoint("/router/api/v1/user/devices"))
+            .await
+            .expect("a translated option name must not fail the device list");
+        server.abort();
+
+        assert_eq!(resp.data.len(), 1);
+        let info = &resp.data[0];
+        assert_eq!(info.sku, "H66A1");
+        assert_eq!(info.device_type, DeviceType::Light);
+        assert_eq!(info.capabilities.len(), 12, "no control is lost");
+        assert_eq!(info.capabilities[9].instance, "movieMode");
+        let option = h66a1_movie_mode_option(info);
+        assert_eq!(option.name, "Game");
+        assert_eq!(option.value, json!(0));
+        assert!(option.extras.is_empty());
+
+        let cache = fresh_cache();
+        let options = CacheGetOptions {
+            topic: "http-api",
+            key: "device-list-fetch",
+            soft_ttl: Duration::from_secs(900),
+            hard_ttl: ONE_WEEK,
+            negative_ttl: Duration::from_secs(60),
+            allow_stale: true,
+        };
+        let fetch: DeviceListFetch =
+            serde_json::from_value(json!({"fetched_at_ms": 5, "devices": resp.data})).unwrap();
+        crate::cache::cache_get_inner(&cache, options, async {
+            Ok(CacheComputeResult::Value(fetch))
+        })
+        .await
+        .unwrap();
+
+        // What is on disk holds the name as plain text, which is the form
+        // versions before this change wrote and can read.
+        let stored = cache
+            .topic("http-api")
+            .unwrap()
+            .get("device-list-fetch")
+            .unwrap()
+            .expect("the list was cached");
+        let stored: JsonValue = serde_json::from_slice(&stored.data).unwrap();
+        assert_eq!(
+            stored
+                .pointer("/result/Ok/devices/0/capabilities/9/parameters/fields/0/options/0/name"),
+            Some(&json!("Game"))
+        );
+
+        let replay: DeviceListFetch = crate::cache::cache_get_inner(&cache, options, async {
+            anyhow::bail!("a fresh cache entry is served without a request")
+        })
+        .await
+        .expect("the cached list is readable");
+        assert_eq!(replay.fetched_at_ms, 5);
+        assert_eq!(h66a1_movie_mode_option(&replay.devices[0]).name, "Game");
     }
 
     pub(crate) fn music_device() -> HttpDeviceInfo {
