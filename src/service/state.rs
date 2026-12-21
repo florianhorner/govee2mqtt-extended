@@ -8,7 +8,7 @@ use crate::platform_api::{
     DeviceCapability, DeviceCapabilityKind, DeviceType, GoveeApiClient, MusicModeSettings,
 };
 use crate::service::coordinator::Coordinator;
-use crate::service::device::{Device, PendingColor};
+use crate::service::device::{Device, PendingColor, VideoPowerOff};
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
 use crate::temperature::{TemperatureScale, TemperatureValue};
@@ -184,6 +184,21 @@ impl State {
     /// This method will not return until the calling task is permitted
     /// to proceed with its control attempt.
     pub async fn resolve_device_for_control(
+        self: &Arc<Self>,
+        label: &str,
+    ) -> anyhow::Result<Coordinator> {
+        let control = self.coordinate_device_control(label).await?;
+        self.supersede_video_power_off(&control).await;
+        Ok(control)
+    }
+
+    pub(super) async fn supersede_video_power_off(&self, control: &Coordinator) {
+        if let Some(stored) = self.devices_by_id.lock().await.get_mut(&control.id) {
+            stored.video_power_off = VideoPowerOff::Idle;
+        }
+    }
+
+    pub(super) async fn coordinate_device_control(
         self: &Arc<Self>,
         label: &str,
     ) -> anyhow::Result<Coordinator> {
@@ -1178,7 +1193,7 @@ impl State {
     /// device whose `type` the Platform API leaves out has no light-only
     /// power command.
     ///
-    /// A device the bridge has recorded as out of video mode is left alone:
+    /// A device recorded out of video mode with no power-off due is left alone:
     /// writing the colour would wake a dark strip and wipe a running scene,
     /// for example when an automation switches Dream View off every time the
     /// TV goes off. With the record on or unknown the exit is sent. The
@@ -1188,10 +1203,16 @@ impl State {
     /// the colour write and of the status read and Home Assistant update
     /// behind it: those can fail after the colour has reached the device,
     /// and the strip would stay on. The first error is returned.
+    ///
+    /// If the colour was accepted but power-off failed, another explicit
+    /// OFF retries just the power-off, choosing a route from current state.
+    /// Another control or a report that the strip is off settles it.
     pub async fn device_leave_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let stored = self.device_by_id(&device.id).await;
         let current = stored.as_ref().unwrap_or(device);
-        if current.video_mode() == Some(false) {
+        let retry_power_off =
+            current.video_mode() == Some(false) && current.video_power_off == VideoPowerOff::Retry;
+        if current.video_mode() == Some(false) && !retry_power_off {
             log::info!("{device} is recorded as out of video mode; nothing to send");
             return Ok(());
         }
@@ -1225,7 +1246,9 @@ impl State {
         let target = without_lan.as_ref().unwrap_or(current);
 
         let colour_written: anyhow::Result<()> = async {
-            if let Some((iot, info)) = &stand_in {
+            if retry_power_off {
+                log::info!("Retrying the power-off that leaving video mode owes {device}");
+            } else if let Some((iot, info)) = &stand_in {
                 log::info!("Using IoT API to leave video mode on {device}");
                 match restore {
                     PendingColor::Kelvin(kelvin) => {
@@ -1272,13 +1295,22 @@ impl State {
             Ok(())
         }
         .await;
-        if colour_written.is_ok() {
+        let restore_power = was_powered_off || retry_power_off;
+        {
             let mut stored = self.device_mut(&device.sku, &device.id).await;
-            stored.set_active_scene(None);
-            stored.set_video_mode(false);
+            if retry_power_off && stored.video_power_off != VideoPowerOff::Retry {
+                return Ok(());
+            }
+            if colour_written.is_ok() && !retry_power_off {
+                stored.set_active_scene(None);
+                stored.set_video_mode(false);
+            }
+            if restore_power && stored.video_mode() == Some(false) {
+                stored.video_power_off = VideoPowerOff::Sending;
+            }
         }
 
-        let restored_power = if !was_powered_off {
+        let restored_power = if !restore_power {
             Ok(())
         } else if let Some((iot, info)) = &stand_in {
             let sent = iot.set_power_state(&info.entry, false).await;
@@ -1289,6 +1321,16 @@ impl State {
         } else {
             self.device_power_on(target, false).await
         };
+        if restore_power {
+            let mut stored = self.device_mut(&device.sku, &device.id).await;
+            if stored.video_power_off == VideoPowerOff::Sending {
+                stored.video_power_off = if restored_power.is_err() {
+                    VideoPowerOff::Retry
+                } else {
+                    VideoPowerOff::Idle
+                };
+            }
+        }
         // The device guard is released: notifying while holding it deadlocks.
         let notified = self.notify_of_state_change(&device.id).await;
         for (step, result) in [
