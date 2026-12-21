@@ -981,6 +981,80 @@ mod test {
         }
     }
 
+    /// Issue 68: once its translated option name can be read, an H66A1 is an
+    /// ordinary light. `movieMode` itself gets no entity and costs no other.
+    #[tokio::test]
+    async fn an_h66a1_with_a_translated_movie_mode_publishes_its_light_and_segments() {
+        let info = crate::platform_api::test::h66a1_device();
+        let segments = info
+            .supports_segmented_rgb()
+            .expect("a segmented light")
+            .count();
+        assert!(segments > 0);
+        let mut device = ServiceDevice::new(&info.sku, &info.device);
+        device.http_device_info = Some(info.clone());
+
+        let state: StateHandle = Arc::new(State::new());
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("movieMode must not fail the device");
+        assert!(entities.is_complete());
+        assert_eq!(entities.state_only_len(), 0);
+
+        let payloads = entities.discovery_payloads().unwrap();
+        let light_id = format!("gv2mqtt-{}", crate::service::hass::topic_safe_id(&device));
+        let light = payloads
+            .iter()
+            .find(|payload| payload["unique_id"] == light_id.as_str())
+            .expect("the main light");
+        assert_eq!(light["brightness"], true);
+        assert!(light["supported_color_modes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("rgb")));
+        let segment_lights = payloads
+            .iter()
+            .filter_map(|payload| payload["unique_id"].as_str())
+            .filter_map(|id| id.strip_prefix(&format!("{light_id}-")))
+            .filter(|segment| segment.parse::<u32>().is_ok())
+            .count();
+        assert_eq!(segment_lights, segments);
+        assert!(
+            !payloads
+                .iter()
+                .any(|payload| payload.to_string().to_lowercase().contains("movie")),
+            "movieMode itself is not offered"
+        );
+
+        // The same light without movieMode has exactly the same entities.
+        let mut without = device.clone();
+        without
+            .http_device_info
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .retain(|cap| cap.instance != "movieMode");
+        assert_eq!(
+            without
+                .http_device_info
+                .as_ref()
+                .unwrap()
+                .capabilities
+                .len()
+                + 1,
+            info.capabilities.len()
+        );
+        assert_eq!(entity_count(&without).await, entities.len());
+    }
+
     /// Enumerates against a state that already holds an (empty) scene catalog
     /// for the device, so the light entity's effect list is served from cache
     /// and no test ever reaches out to the Govee API.
