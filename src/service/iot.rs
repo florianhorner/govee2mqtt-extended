@@ -18,6 +18,14 @@ pub struct IotClient {
     client: mosquitto_rs::Client,
 }
 
+#[cfg(test)]
+impl IotClient {
+    /// An IoT client over a broker the test controls.
+    pub(crate) fn from_client(client: mosquitto_rs::Client) -> Self {
+        Self { client }
+    }
+}
+
 impl IotClient {
     pub fn is_device_compatible(&self, device: &DeviceEntry) -> bool {
         device.device_ext.device_settings.topic.is_some()
@@ -438,6 +446,15 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
                 GoveeBlePacket::NotifyHumidifierMode(NotifyHumidifierMode { mode, param }) => {
                     device.set_humidifier_work_mode_and_param(mode, param);
                 }
+                GoveeBlePacket::NotifyRiceCookerActiveProgram(rc) => {
+                    device.set_rice_cooker_program(rc.program);
+                }
+                GoveeBlePacket::NotifyRiceCookerProgramPhase(rc) => {
+                    device.set_rice_cooker_program_phase(rc.program, rc.phase);
+                }
+                GoveeBlePacket::NotifyRiceCookerProgramParams(rc) => {
+                    device.set_rice_cooker_params(rc);
+                }
                 GoveeBlePacket::Generic(_) => {
                     // Ignore packets that we can't decode
                 }
@@ -459,6 +476,18 @@ fn merge_iot_packet(device: &mut Device, sku: &str, packet: &Packet) {
     // if the other fields are present
     if let Some(on_off) = packet.state.on_off {
         state.on = on_off != 0;
+    }
+
+    // `set_iot_device_status` re-stamps every packet, including ones whose
+    // merge only carries the cached power or colour forward. Note when the
+    // packet itself observed them.
+    let carries_color =
+        packet.state.color.is_some() || packet.state.color_temperature_kelvin.is_some();
+    if carries_color || packet.state.on_off.is_some() || packet.state.brightness.is_some() {
+        device.last_iot_power_update = Some(Utc::now());
+    }
+    if carries_color {
+        device.last_iot_color_update = Some(Utc::now());
     }
     device.set_iot_device_status(state);
 }
@@ -649,5 +678,203 @@ mod test {
         let state = device.device_state().expect("device state");
         assert_eq!(state.mode, Some(5));
         assert_eq!(state.mode_updated, Some(observed));
+    }
+
+    /// Verbatim H7180 `multiSync` push from the 2026-09-01 capture,
+    /// 07:10:32: program 3 was started from the
+    /// Govee app with a 113.00°F (45°C) set temperature. Only the
+    /// device id and transaction are anonymized; the frames are real.
+    const H7180_PROGRAM_3_MULTISYNC: &str = r#"{
+        "proType": 2,
+        "sku": "H7180",
+        "device": "16:03:AA:BB:CC:DD:EE:FF",
+        "softVersion": "1.00.23",
+        "wifiSoftVersion": "1.00.23",
+        "cmd": "multiSync",
+        "type": 0,
+        "transaction": "u_0",
+        "pactType": 2,
+        "pactCode": 1,
+        "state": {"result": 1},
+        "op": {"command": [
+            "qgUAAwAAAAAAAAAAAAAAAAAAAKw=",
+            "qgUDAEYAAAEsJALQAQAAAAABADE=",
+            "qhkDAQAAAAAAAAAAAAAAAAAAALE="
+        ]}
+    }"#;
+
+    #[test]
+    fn rice_cooker_multisync_populates_program_state() {
+        let mut device = Device::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+
+        let packet: Packet = serde_json::from_str(H7180_PROGRAM_3_MULTISYNC).unwrap();
+        merge_iot_packet(&mut device, "H7180", &packet);
+
+        assert_eq!(device.rice_cooker_program, Some(3));
+        assert_eq!(device.rice_cooker_phase, Some(1));
+        let params = device.rice_cooker_params.expect("program params decoded");
+        assert_eq!(params.program, 3);
+        assert_eq!(params.set_temperature_centi_fahrenheit(), Some(11300));
+    }
+
+    /// Verbatim idle `cmd:"status"` reply from the same capture
+    /// (07:09:35): nine report frames, most of which are still
+    /// undecoded families — they must merge without effect while the
+    /// program/phase frames land, and `onOff:0` must flow through.
+    #[test]
+    fn rice_cooker_idle_status_reports_standby() {
+        let payload = r#"{
+            "proType": 2,
+            "sku": "H7180",
+            "device": "16:03:AA:BB:CC:DD:EE:FF",
+            "softVersion": "1.00.23",
+            "wifiSoftVersion": "1.00.23",
+            "cmd": "status",
+            "type": 0,
+            "transaction": "x_0",
+            "pactType": 2,
+            "pactCode": 1,
+            "state": {"onOff": 0, "sta": {"stc": "19_0_55_669620"}, "result": 1},
+            "op": {"command": [
+                "qhcAAAAAAAAAAAAAAAAAAAAAAL0=",
+                "qgUAAAAAAAAAAAAAAAAAAAAAAK8=",
+                "qgUAAAAAAAAAAAAAAAAAAAAAAK8=",
+                "qhkAAAAAAAAAAAAAAAAAAAAAALM=",
+                "qhYA/////wEAAAAAAAAAAAAAAL0=",
+                "qiIAMywC0AAAAAAAAAAAAAAAAEU=",
+                "qiMAAAABAAAAAAAAAAAAAAAAAIg=",
+                "qiQAAAAAAAAAAAAAAAAAAAAAAI4=",
+                "qiUAAAAAAAAAAAAAAAAAAAAAAI8="
+            ]}
+        }"#;
+        let mut device = Device::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+
+        let packet: Packet = serde_json::from_str(payload).unwrap();
+        merge_iot_packet(&mut device, "H7180", &packet);
+
+        assert_eq!(device.rice_cooker_program, Some(0));
+        assert_eq!(device.rice_cooker_phase, Some(0));
+        assert!(device.rice_cooker_params.is_none());
+        let status = device.iot_device_status.as_ref().expect("status cached");
+        assert!(!status.on);
+    }
+
+    /// Stop sequence (07:09:39 burst): after a program was active, a
+    /// standby push must reset both program and phase.
+    #[test]
+    fn rice_cooker_standby_push_clears_active_program() {
+        let mut device = Device::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+
+        let running: Packet = serde_json::from_str(H7180_PROGRAM_3_MULTISYNC).unwrap();
+        merge_iot_packet(&mut device, "H7180", &running);
+
+        let standby = r#"{
+            "proType": 2,
+            "sku": "H7180",
+            "device": "16:03:AA:BB:CC:DD:EE:FF",
+            "softVersion": "1.00.23",
+            "wifiSoftVersion": "1.00.23",
+            "cmd": "multiSync",
+            "type": 0,
+            "transaction": "u_1",
+            "pactType": 2,
+            "pactCode": 1,
+            "state": {"result": 1},
+            "op": {"command": [
+                "qhkAAAAAAAAAAAAAAAAAAAAAALM=",
+                "qgUAAAAAAAAAAAAAAAAAAAAAAK8="
+            ]}
+        }"#;
+        let packet: Packet = serde_json::from_str(standby).unwrap();
+        merge_iot_packet(&mut device, "H7180", &packet);
+
+        assert_eq!(device.rice_cooker_program, Some(0));
+        assert_eq!(device.rice_cooker_phase, Some(0));
+        // The last program's parameter block remains as a residual
+        // report, exactly as the device itself keeps sending it.
+        assert!(device.rice_cooker_params.is_some());
+    }
+
+    /// Keep Warm is program 0 with phase 8. These push payloads are not
+    /// verbatim captures: each frame is the idle frame of the 07:09:35
+    /// capture with the phase byte set to 8 and the XOR checksum recomputed.
+    /// Whichever order the two frames arrive in, after a program has run the
+    /// device must end up on program 0, phase 8.
+    #[test]
+    fn rice_cooker_keep_warm_push_sets_phase_8_in_either_order() {
+        const PHASE_8: &str = "qhkACAAAAAAAAAAAAAAAAAAAALs=";
+        const PROGRAM_0: &str = "qgUAAAAAAAAAAAAAAAAAAAAAAK8=";
+
+        for frames in [[PHASE_8, PROGRAM_0], [PROGRAM_0, PHASE_8]] {
+            let mut device = Device::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+            let running: Packet = serde_json::from_str(H7180_PROGRAM_3_MULTISYNC).unwrap();
+            merge_iot_packet(&mut device, "H7180", &running);
+            assert_eq!(device.rice_cooker_program, Some(3));
+
+            let keep_warm = format!(
+                r#"{{
+                "proType": 2,
+                "sku": "H7180",
+                "device": "16:03:AA:BB:CC:DD:EE:FF",
+                "softVersion": "1.00.23",
+                "wifiSoftVersion": "1.00.23",
+                "cmd": "multiSync",
+                "type": 0,
+                "transaction": "u_2",
+                "pactType": 2,
+                "pactCode": 1,
+                "state": {{"result": 1}},
+                "op": {{"command": ["{}", "{}"]}}
+            }}"#,
+                frames[0], frames[1]
+            );
+            let packet: Packet = serde_json::from_str(&keep_warm).unwrap();
+            merge_iot_packet(&mut device, "H7180", &packet);
+
+            assert_eq!(device.rice_cooker_program, Some(0), "{frames:?}");
+            assert_eq!(device.rice_cooker_phase, Some(8), "{frames:?}");
+        }
+    }
+
+    /// A packet that carries no power (here: mode only) re-stamps the status
+    /// time while the merge carries the cached `on` forward. That must not
+    /// look like a newer report of power than a command the bridge sent
+    /// after the last real one; a packet that does carry power still wins.
+    #[test]
+    fn a_packet_without_power_does_not_hide_a_pending_power_command() {
+        let mut device = Device::new("H605C", "30:F2:AA:BB:CC:DD:EE:FF");
+        let packet = |state: &str| -> Packet {
+            serde_json::from_str(&format!(
+                r#"{{"sku":"H605C","device":"30:F2:AA:BB:CC:DD:EE:FF","cmd":"status",
+                    "state":{state}}}"#
+            ))
+            .unwrap()
+        };
+
+        merge_iot_packet(
+            &mut device,
+            "H605C",
+            &packet(r#"{"onOff":1,"brightness":50}"#),
+        );
+        device.set_power_command(false);
+        merge_iot_packet(&mut device, "H605C", &packet(r#"{"mode":5}"#));
+
+        assert_eq!(
+            device.device_state().map(|state| state.on),
+            Some(true),
+            "the carried-forward state still reads on"
+        );
+        assert_eq!(
+            device.is_powered_off(),
+            Some(true),
+            "a packet without power must not drop the pending power-off"
+        );
+
+        merge_iot_packet(&mut device, "H605C", &packet(r#"{"onOff":1}"#));
+        assert_eq!(
+            device.is_powered_off(),
+            Some(false),
+            "a report of power after the command wins"
+        );
     }
 }

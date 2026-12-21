@@ -9,7 +9,8 @@ use crate::hass_mqtt::number::{MusicSensitivityNumber, WorkModeNumber};
 use crate::hass_mqtt::scene::SceneConfig;
 use crate::hass_mqtt::select::{SceneModeSelect, WorkModeSelect};
 use crate::hass_mqtt::sensor::{
-    CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic, SceneInfoSensor,
+    CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic, RiceCookerProgramSensor,
+    RiceCookerSetTemperatureSensor, SceneInfoSensor,
 };
 use crate::hass_mqtt::switch::CapabilitySwitch;
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
@@ -294,7 +295,23 @@ async fn enumerate_device_entities(
         entities.add(Humidifier::new(d, state).await?);
     }
 
-    if d.device_type() != DeviceType::Light {
+    // Rice cookers (H7180) never appear in the Platform API, so their
+    // read-only state sensors are declared from the quirk identity
+    // rather than from capability metadata. The values come from the
+    // device's account-topic reports; see the rice cooker codecs in
+    // ble.rs. No write controls: the command direction has never been
+    // captured.
+    let is_rice_cooker =
+        matches!(d.device_type(), DeviceType::Other(ref t) if t == "devices.types.rice_cooker");
+    if is_rice_cooker {
+        entities.add(RiceCookerProgramSensor::new(d, state));
+        entities.add(RiceCookerSetTemperatureSensor::new(d, state).await);
+    }
+
+    // A rice cooker has no light effects, so it skips the scene lookup: a
+    // cold cache would otherwise block each of its reports on a request to
+    // Govee's light-effect service.
+    if d.device_type() != DeviceType::Light && !is_rice_cooker {
         let scenes = if fetch_scenes {
             SceneModeSelect::new(d, state).await
         } else {
@@ -399,7 +416,9 @@ async fn enumerate_device_entities(
 mod test {
     use super::*;
     use crate::platform_api::{DeviceParameters, HttpDeviceInfo};
-    use crate::service::state::{SceneCatalogCache, State};
+    use crate::service::state::{
+        SceneCatalogCache, SceneCatalogCategory, SceneCatalogEntry, State,
+    };
     use std::sync::Arc;
 
     const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
@@ -450,6 +469,87 @@ mod test {
                 .any(|payload| payload.get("supported_color_modes").is_some()),
             "no light config with an emptied effect list goes out"
         );
+    }
+
+    /// The unique ids of the scene selects published for `device` when its
+    /// cached scene catalog holds one scene, so no request leaves the test.
+    async fn scene_select_ids(device: &ServiceDevice) -> Vec<String> {
+        let state: StateHandle = Arc::new(State::new());
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![SceneCatalogCategory {
+                    name: "All".to_string(),
+                    scenes: vec![SceneCatalogEntry {
+                        name: "Sunrise".to_string(),
+                        icon_urls: vec![],
+                        hint: None,
+                    }],
+                }],
+            });
+        }
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(device, &state, &mut entities)
+            .await
+            .expect("enumeration must not fail");
+        entities
+            .discovery_payloads()
+            .unwrap()
+            .iter()
+            .filter_map(|payload| payload["unique_id"].as_str())
+            .filter(|id| id.ends_with("-mode-scene"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A rice cooker has no light effects. Every report it sends reaches the
+    /// enumerator, so a scene lookup there would put a request to Govee's
+    /// light-effect service in front of each report whenever the scene cache
+    /// is cold. The cached scene below stands in for that lookup.
+    #[tokio::test]
+    async fn a_rice_cooker_does_not_look_up_scenes() {
+        let cooker = ServiceDevice::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+        assert_eq!(
+            scene_select_ids(&cooker).await,
+            Vec::<String>::new(),
+            "a rice cooker must not get a scene select"
+        );
+    }
+
+    /// The control for the test above: the same catalog gives another
+    /// non-light device its scene select, so the rice cooker result comes
+    /// from the exclusion and not from the way the catalog is seeded.
+    #[tokio::test]
+    async fn a_kettle_still_gets_its_scene_select() {
+        let kettle = ServiceDevice::new("H7170", "16:03:AA:BB:CC:DD:EE:00");
+        assert_eq!(scene_select_ids(&kettle).await.len(), 1);
+    }
+
+    /// The exclusion removes the scene lookup and nothing else: both cooker
+    /// sensors are still published.
+    #[tokio::test]
+    async fn a_rice_cooker_still_publishes_its_two_sensors() {
+        let cooker = ServiceDevice::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&cooker, &state, &mut entities)
+            .await
+            .expect("enumeration must not fail");
+        assert!(entities.is_complete());
+        let names: Vec<String> = entities
+            .discovery_payloads()
+            .unwrap()
+            .iter()
+            .filter_map(|payload| payload["name"].as_str().map(str::to_string))
+            .collect();
+        for name in ["Program", "Set Temperature"] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "missing {name} sensor in {names:?}"
+            );
+        }
     }
 
     #[tokio::test]

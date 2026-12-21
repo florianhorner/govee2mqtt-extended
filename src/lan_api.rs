@@ -1006,6 +1006,19 @@ impl Client {
     }
 }
 
+/// Simulated devices share the fixed command port. Only the standard
+/// loopback address is available by default on macOS. Keep the guard
+/// until the socket closes so parallel tests cannot race to bind it.
+#[cfg(test)]
+pub(crate) async fn bind_loopback_device() -> (tokio::sync::MutexGuard<'static, ()>, UdpSocket) {
+    static PORT: Mutex<()> = Mutex::const_new(());
+    let guard = PORT.lock().await;
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, CMD_PORT))
+        .await
+        .expect("bind the loopback device command port");
+    (guard, socket)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,11 +1454,7 @@ mod tests {
 
     // -- Loopback integration: prove the on-wire retransmit bound --
 
-    async fn loopback_client(policy: LanQueryPolicy) -> (Client, LanDevice, UdpSocket) {
-        // Bind the device side first so client sends have a receiver.
-        let device_sock = UdpSocket::bind(("127.0.0.1", CMD_PORT))
-            .await
-            .expect("bind 127.0.0.1:4003 for test device");
+    async fn loopback_client(policy: LanQueryPolicy) -> (Client, LanDevice) {
         let options = DiscoOptions {
             enable_multicast: false,
             additional_addresses: vec![],
@@ -1456,7 +1465,7 @@ mod tests {
         };
         let (client, _scan) = Client::new(options).await.expect("client");
         let device = LanDevice {
-            ip: "127.0.0.1".parse().unwrap(),
+            ip: Ipv4Addr::LOCALHOST.into(),
             device: "AA:BB:CC:DD:EE:FF:00:11".to_string(),
             sku: "H6001".to_string(),
             ble_version_hard: String::new(),
@@ -1464,7 +1473,7 @@ mod tests {
             wifi_version_hard: String::new(),
             wifi_version_soft: String::new(),
         };
-        (client, device, device_sock)
+        (client, device)
     }
 
     /// Count datagrams arriving at the device socket until `idle`
@@ -1494,8 +1503,7 @@ mod tests {
             .map(|e| e.consecutive_failures)
     }
 
-    // All loopback scenarios share fixed ports 4002/4003, so they run
-    // inside ONE test to avoid a bind race under the parallel harness.
+    // These scenarios share one client and its breaker state.
     // 100ms backoff gives the scenario-B reply a ~200ms window instead
     // of ~40ms — thin margins flake on loaded CI boxes.
     #[tokio::test]
@@ -1504,7 +1512,8 @@ mod tests {
             attempts: 3,
             initial_backoff: 100 * MS,
         };
-        let (client, device, device_sock) = loopback_client(policy).await;
+        let (_port, device_sock) = bind_loopback_device().await;
+        let (client, device) = loopback_client(policy).await;
 
         // Scenario A: device never answers. The client must send
         // exactly `attempts` datagrams and then fail. This is the
