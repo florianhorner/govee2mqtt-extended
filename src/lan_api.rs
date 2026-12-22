@@ -1,6 +1,7 @@
 use crate::ble::{Base64HexBytes, SetSceneCode};
 use crate::opt_env_var;
 use crate::platform_api::from_json;
+use crate::service::state::{Control, Dispatch};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
 use if_addrs::IfAddr;
@@ -515,10 +516,71 @@ pub struct LanDevice {
 
 impl LanDevice {
     pub async fn send_request(&self, msg: Request) -> anyhow::Result<()> {
-        log::trace!("LanDevice::send_request to {:?} {msg:?}", self.ip);
-        let client = udp_socket_for_target(self.ip).await?;
+        Dispatch::Untracked.bind(self).send_request(msg).await
+    }
+
+    pub async fn send_turn(&self, on: bool) -> anyhow::Result<()> {
+        Dispatch::Untracked.bind(self).send_turn(on).await
+    }
+
+    pub async fn send_brightness(&self, percent: u8) -> anyhow::Result<()> {
+        Dispatch::Untracked
+            .bind(self)
+            .send_brightness(percent)
+            .await
+    }
+
+    pub async fn send_color_rgb(&self, color: DeviceColor) -> anyhow::Result<()> {
+        Dispatch::Untracked.bind(self).send_color_rgb(color).await
+    }
+
+    pub async fn send_real(&self, commands: Vec<String>) -> anyhow::Result<()> {
+        Dispatch::Untracked.bind(self).send_real(commands).await
+    }
+
+    pub async fn send_color_temperature_kelvin(
+        &self,
+        color_temperature_kelvin: u32,
+    ) -> anyhow::Result<()> {
+        Dispatch::Untracked
+            .bind(self)
+            .send_color_temperature_kelvin(color_temperature_kelvin)
+            .await
+    }
+
+    pub async fn encode_scene_by_name(&self, scene_name: &str) -> anyhow::Result<Vec<String>> {
+        for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
+            for scene in category.scenes {
+                for effect in scene.light_effects {
+                    if scene.scene_name == scene_name && effect.scene_code != 0 {
+                        let encoded = Base64HexBytes::encode_for_sku(
+                            "Generic:Light",
+                            &SetSceneCode::new(effect.scene_code, effect.scence_param),
+                        )?
+                        .base64();
+                        log::info!(
+                            "sending scene packet {encoded:x?} for {scene_name}, code {}",
+                            effect.scene_code
+                        );
+                        return Ok(encoded);
+                    }
+                }
+            }
+        }
+
+        anyhow::bail!("unable to set scene {scene_name} for {}", self.device);
+    }
+}
+
+impl Control<'_, LanDevice> {
+    pub async fn send_request(&self, msg: Request) -> anyhow::Result<()> {
+        log::trace!("LanDevice::send_request to {:?} {msg:?}", self.sender.ip);
+        let client = udp_socket_for_target(self.sender.ip).await?;
         let data = serde_json::to_string(&RequestMessage { msg })?;
-        client.send_to(data.as_bytes(), (self.ip, CMD_PORT)).await?;
+        self.dispatch.handoff(None).await;
+        client
+            .send_to(data.as_bytes(), (self.sender.ip, CMD_PORT))
+            .await?;
 
         Ok(())
     }
@@ -557,29 +619,6 @@ impl LanDevice {
             color_temperature_kelvin,
         })
         .await
-    }
-
-    pub async fn encode_scene_by_name(&self, scene_name: &str) -> anyhow::Result<Vec<String>> {
-        for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
-            for scene in category.scenes {
-                for effect in scene.light_effects {
-                    if scene.scene_name == scene_name && effect.scene_code != 0 {
-                        let encoded = Base64HexBytes::encode_for_sku(
-                            "Generic:Light",
-                            &SetSceneCode::new(effect.scene_code, effect.scence_param),
-                        )?
-                        .base64();
-                        log::info!(
-                            "sending scene packet {encoded:x?} for {scene_name}, code {}",
-                            effect.scene_code
-                        );
-                        return Ok(encoded);
-                    }
-                }
-            }
-        }
-
-        anyhow::bail!("unable to set scene {scene_name} for {}", self.device);
     }
 }
 

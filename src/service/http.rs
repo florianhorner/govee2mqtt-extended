@@ -142,13 +142,7 @@ async fn device_set_brightness(
     State(state): State<StateHandle>,
     Path((id, level)): Path<(String, u8)>,
 ) -> Result<Response, Response> {
-    let device = state
-        .coordinate_device_control(&id)
-        .await
-        .map_err(not_found)?;
-    if device.supports_brightness() {
-        state.supersede_video_power_off(&device).await;
-    }
+    let device = resolve_device_for_control(&state, &id).await?;
 
     state
         .device_set_brightness(&device, level)
@@ -302,6 +296,58 @@ fn build_router(state: StateHandle) -> Router {
         .route("/", get(redirect_to_index))
         .nest_service("/assets", ServeDir::new("assets"))
         .with_state(state)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn incomplete_light_metadata_does_not_cancel_a_pending_power_off() {
+    use crate::service::hass::tests::{assert_power_only_retry, dark_strip_left_lit};
+    let id = "AA:BB:CC:DD:EE:FF:42:2A";
+    for (control, expected) in [
+        ("brightness", "unexpected parameter type for brightness"),
+        ("rgb", "device has no colorRgb"),
+        ("kelvin", "device has no colorTemperatureK"),
+        ("on", "device has no powerSwitch"),
+        ("off", "device has no powerSwitch"),
+        (
+            "bad range",
+            "unexpected parameter type for colorTemperatureK",
+        ),
+        ("bad enum", "powerSwitch has no on/off"),
+    ] {
+        let (state, captured, fail_power) = dark_strip_left_lit().await;
+        let original = state.device_by_id(id).await.unwrap().video_power_off;
+        let instance = match control {
+            "bad range" => "colorTemperatureK",
+            "bad enum" => "powerSwitch",
+            _ => "brightness",
+        };
+        let info = serde_json::from_value(serde_json::json!({
+            "device":id, "sku":"H605C", "type":"devices.types.light",
+            "capabilities":[{"type":"devices.capabilities.range","instance":instance}]
+        }))
+        .unwrap();
+        state
+            .device_mut("H605C", id)
+            .await
+            .set_http_device_info(info);
+        let handle = State(state.clone());
+        let result = match control {
+            "brightness" => device_set_brightness(handle, Path((id.into(), 42))).await,
+            "rgb" => device_set_color(handle, Path((id.into(), "red".into()))).await,
+            "kelvin" | "bad range" => {
+                device_set_color_temperature(handle, Path((id.into(), 3000))).await
+            }
+            "on" | "bad enum" => device_power_on(handle, Path(id.into())).await,
+            _ => device_power_off(handle, Path(id.into())).await,
+        };
+        let body = axum::body::to_bytes(result.unwrap_err().into_body(), 4096)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert!(message.contains(expected), "{control}: {message}");
+        assert_power_only_retry(&state, &captured, &fail_power, original).await;
+    }
 }
 
 #[cfg(test)]

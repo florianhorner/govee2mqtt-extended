@@ -720,7 +720,6 @@ async fn set_music_palette(
         .map(|color| crate::music::parse_hex_color(color))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    state.supersede_video_power_off(&device).await;
     state
         .device_set_music_palette(
             &device,
@@ -834,22 +833,6 @@ async fn mqtt_light_command(
     let device = state.coordinate_device_control(&id).await?;
 
     let command: HassLightCommand = serde_json::from_str(&payload)?;
-    let actionable = if command.state == "OFF" {
-        true
-    } else if command.brightness.is_some() {
-        device.supports_brightness()
-    } else if command.effect.is_some() {
-        false
-    } else if command.color.is_some() {
-        device.supports_rgb()
-    } else if command.color_temp.is_some() {
-        device.get_color_temperature_range().is_some()
-    } else {
-        true
-    };
-    if actionable {
-        state.supersede_video_power_off(&device).await;
-    }
     log::info!("Command for {device}: {payload}");
 
     let is_light = device.device_type() == DeviceType::Light;
@@ -950,10 +933,8 @@ async fn mqtt_light_segment_command(
 
         log::info!("Using Platform API to control {device} segment");
 
+        let client = state.dispatch(&device).bind(&client);
         if let Some(brightness) = command.brightness {
-            if info.supports_segmented_brightness().is_some() {
-                state.supersede_video_power_off(&device).await;
-            }
             client
                 .set_segment_brightness(info, segment, brightness)
                 .await?;
@@ -968,9 +949,6 @@ async fn mqtt_light_segment_command(
             // client.set_segment_brightness(&info, segment, 0).await?;
         }
         if let Some(color) = &command.color {
-            if info.capability_by_instance("segmentedColorRgb").is_some() {
-                state.supersede_video_power_off(&device).await;
-            }
             client
                 .set_segment_rgb(info, segment, color.r, color.g, color.b)
                 .await?;
@@ -1037,7 +1015,6 @@ async fn mqtt_switch_command(
     };
 
     if instance == "powerSwitch" {
-        state.supersede_video_power_off(&device).await;
         state.device_power_on(&device, on).await?;
     } else if instance == "dreamViewToggle" && dream_view_over_ptreal(&device.sku) {
         // Govee's cloud answers this toggle with 400 "The device does not
@@ -1046,21 +1023,17 @@ async fn mqtt_switch_command(
         // video frame over ptReal instead; OFF writes the last colour back.
         // Every other model keeps the cloud call below.
         if on {
-            state.supersede_video_power_off(&device).await;
             state.device_set_video_mode(&device).await?;
         } else {
             state.device_leave_video_mode(&device).await?;
         }
     } else if let Some(client) = state.get_platform_client().await {
         if let Some(http_dev) = &device.http_device_info {
-            if http_dev
-                .capability_by_instance(&instance)
-                .and_then(|cap| cap.enum_parameter_by_name(if on { "on" } else { "off" }))
-                .is_some()
-            {
-                state.supersede_video_power_off(&device).await;
-            }
-            client.set_toggle_state(http_dev, &instance, on).await?;
+            state
+                .dispatch(&device)
+                .bind(&client)
+                .set_toggle_state(http_dev, &instance, on)
+                .await?;
         } else {
             anyhow::bail!("No platform state available to set {id} {instance} to {on}");
         }
@@ -1276,7 +1249,7 @@ pub fn camel_case_to_space_separated(camel: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::hass_mqtt::instance::EntityInstance;
     use crate::platform_api::{
@@ -4089,7 +4062,7 @@ mod tests {
     /// A TV backlight that was off and is in Dream View, behind a Platform
     /// API whose next power command fails: the first OFF restores the
     /// colour, which wakes the strip, and its power-off is refused.
-    async fn dark_strip_left_lit() -> (
+    pub(in crate::service) async fn dark_strip_left_lit() -> (
         StateHandle,
         crate::platform_api::test::Captured,
         Arc<std::sync::atomic::AtomicBool>,
@@ -4114,6 +4087,45 @@ mod tests {
             "the colour is restored, then the power-off is attempted"
         );
         (state, captured, fail_power)
+    }
+
+    pub(in crate::service) async fn assert_power_only_retry(
+        state: &StateHandle,
+        captured: &crate::platform_api::test::Captured,
+        fail_power: &std::sync::atomic::AtomicBool,
+        original: crate::service::device::VideoPowerOff,
+    ) {
+        use crate::service::device::VideoPowerOff;
+        assert!(matches!(original, VideoPowerOff::Retry(_)));
+        assert_eq!(platform_controls_after(captured, 2), []);
+        let mut info = tv_backlight_info();
+        info.capabilities.push(
+            serde_json::from_value(serde_json::json!({
+                "type": "devices.capabilities.range", "instance": "brightness",
+                "parameters": {"dataType":"INTEGER","range":{"min":1,"max":100,"precision":1}}
+            }))
+            .unwrap(),
+        );
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            assert_eq!(device.video_power_off, original);
+            assert_eq!(device.video_mode(), Some(false));
+            device.set_http_device_info(info);
+        }
+        fail_power.store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                dream_view_command(state, TV_BACKLIGHT_ID, "OFF"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                platform_controls_after(captured, 2),
+                [("powerSwitch".to_string(), serde_json::json!(0))]
+            );
+        }
     }
 
     #[tokio::test]
@@ -4159,6 +4171,195 @@ mod tests {
             platform_controls_after(&captured, 2),
             [("powerSwitch".to_string(), serde_json::json!(0))]
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_shortcut_only_supersedes_attempted_topics() {
+        use crate::service::device::VideoPowerOff;
+        let state = StateHandle::new(crate::service::state::State::new());
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(
+                Client::with_auto_id().unwrap(),
+            ))
+            .await;
+        let ids = [
+            "AA:BB:CC:DD:EE:FF:01:01",
+            "AA:BB:CC:DD:EE:FF:01:02",
+            "AA:BB:CC:DD:EE:FF:01:03",
+        ];
+        let retry = VideoPowerOff::Retry(std::time::Instant::now());
+        for first in ["test/+", "test/a"] {
+            for (id, topic) in ids.into_iter().zip([first, "test/b", first]) {
+                let mut entry = tv_backlight_undoc_entry();
+                entry.device_ext.device_settings.topic =
+                    Some(serde_json::from_value(serde_json::json!(topic)).unwrap());
+                let mut device = state.device_mut("H605C", id).await;
+                device.set_undoc_device_info(entry, None);
+                device.video_power_off = retry;
+            }
+            let item = serde_json::from_value(serde_json::json!({
+                "name":"Test shortcut", "entries":[
+                    {"topic":first,"msgs":[{"msg":{"cmd":"turn"}}]},
+                    {"topic":"test/b","msgs":[{"msg":{"cmd":"turn"}}]}
+                ]
+            }))
+            .unwrap();
+            let error = state.activate_one_click(&item).await.unwrap_err();
+            assert!(error.to_string().contains("sending OneClick"));
+            for id in ids {
+                let expected = if first == "test/a" && id != ids[1] {
+                    VideoPowerOff::Idle
+                } else {
+                    retry
+                };
+                assert_eq!(
+                    state.device_by_id(id).await.unwrap().video_power_off,
+                    expected
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_shortcut_rechecks_topics_without_claiming_new_devices() {
+        use crate::service::device::VideoPowerOff;
+        let (port, published) = spawn_capturing_broker();
+        let state = StateHandle::new(crate::service::state::State::new());
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(
+                connected_client(port).await,
+            ))
+            .await;
+        let retry = VideoPowerOff::Retry(std::time::Instant::now());
+        let first = "AA:BB:CC:DD:EE:FF:01:01";
+        let second = "AA:BB:CC:DD:EE:FF:01:02";
+        let entry = |topic: &str| {
+            let mut entry = tv_backlight_undoc_entry();
+            entry.device_ext.device_settings.topic =
+                Some(serde_json::from_value(serde_json::json!(topic)).unwrap());
+            entry
+        };
+        for (id, topic) in [(first, "test/a"), (second, "test/b")] {
+            let mut device = state.device_mut("H605C", id).await;
+            device.set_undoc_device_info(entry(topic), None);
+            device.video_power_off = retry;
+        }
+        let item = serde_json::from_value(serde_json::json!({
+            "name":"Test shortcut","entries":[{"topic":"test/a","msgs":[{"value":1}]}]
+        }))
+        .unwrap();
+        let snapshot = state.device_by_id(first).await.unwrap();
+        let permit = state.acquire_device_update_permit(&snapshot).await.unwrap();
+        let mut pending = std::pin::pin!(state.activate_one_click(&item));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("shortcut bypassed permit: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        state
+            .device_mut("H605C", first)
+            .await
+            .set_undoc_device_info(entry("test/b"), None);
+        state
+            .device_mut("H605C", second)
+            .await
+            .set_undoc_device_info(entry("test/a"), None);
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            payloads_on(&published, "test/a", Duration::from_secs(2)).await,
+            [r#"{"value":1}"#]
+        );
+        for id in [first, second] {
+            assert_eq!(state.device_by_id(id).await.unwrap().video_power_off, retry);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_request_build_keeps_the_retry_but_a_refused_control_supersedes_it() {
+        use crate::service::device::VideoPowerOff;
+        for malformed in [true, false] {
+            let (state, captured, fail_power) = dark_strip_left_lit().await;
+            let original = state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .unwrap()
+                .video_power_off;
+            let client = state.get_platform_client().await.unwrap();
+            if malformed {
+                state
+                    .set_platform_client(crate::platform_api::GoveeApiClient::new_for_test(
+                        "test-key",
+                        "invalid url",
+                    ))
+                    .await;
+            }
+            let error = mqtt_switch_command(
+                Payload("ON".into()),
+                Params(IdAndInst {
+                    id: TV_BACKLIGHT_ID.into(),
+                    instance: "powerSwitch".into(),
+                }),
+                State(state.clone()),
+            )
+            .await
+            .unwrap_err();
+            if malformed {
+                assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_builder());
+                state.set_platform_client(client).await;
+                assert_power_only_retry(&state, &captured, &fail_power, original).await;
+            } else {
+                assert!(format!("{error:#}").contains("503"));
+                assert_eq!(
+                    state
+                        .device_by_id(TV_BACKLIGHT_ID)
+                        .await
+                        .unwrap()
+                        .video_power_off,
+                    VideoPowerOff::Idle
+                );
+                fail_power.store(false, std::sync::atomic::Ordering::SeqCst);
+                dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    platform_controls_after(&captured, 2),
+                    [("powerSwitch".into(), serde_json::json!(1))]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_valid_dream_view_on_overrides_the_retry_offline() {
+        use crate::service::device::VideoPowerOff;
+        let (state, captured, fail_power) = dark_strip_left_lit().await;
+        let original = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .unwrap()
+            .video_power_off;
+        assert!(matches!(original, VideoPowerOff::Retry(_)));
+        for (command, expected, reason) in [
+            ("ON!", original, "invalid"),
+            ("ON", VideoPowerOff::Idle, "no session or no account"),
+        ] {
+            let error = dream_view_command(&state, TV_BACKLIGHT_ID, command)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason));
+            let device = state.device_by_id(TV_BACKLIGHT_ID).await.unwrap();
+            assert_eq!(device.video_mode(), Some(false));
+            assert_eq!(device.video_power_off, expected);
+        }
+        fail_power.store(false, std::sync::atomic::Ordering::SeqCst);
+        dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+            .await
+            .unwrap();
+        assert_eq!(platform_controls_after(&captured, 2), []);
     }
 
     #[tokio::test]
@@ -4641,6 +4842,38 @@ mod tests {
             platform_controls_after(&captured, 2),
             [("powerSwitch".to_string(), serde_json::json!(0))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_brightness_capability_without_a_range_keeps_the_owed_power_off() {
+        let (state, captured, fail_power) = dark_strip_left_lit().await;
+        let original = state
+            .device_by_id(TV_BACKLIGHT_ID)
+            .await
+            .unwrap()
+            .video_power_off;
+        let mut info = tv_backlight_info();
+        info.capabilities.push(
+            serde_json::from_value(serde_json::json!({
+                "type": "devices.capabilities.range", "instance": "brightness"
+            }))
+            .unwrap(),
+        );
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_http_device_info(info);
+        let error = mqtt_light_command(
+            Payload(r#"{"state":"ON","brightness":42}"#.into()),
+            Params(IdParameter {
+                id: TV_BACKLIGHT_ID.into(),
+            }),
+            State(state.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("unexpected parameter type"));
+        assert_power_only_retry(&state, &captured, &fail_power, original).await;
     }
 
     #[tokio::test]
