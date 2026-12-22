@@ -191,7 +191,10 @@ async fn device_set_scene(
     State(state): State<StateHandle>,
     Path((id, scene)): Path<(String, String)>,
 ) -> Result<Response, Response> {
-    let device = resolve_device_for_control(&state, &id).await?;
+    let device = state
+        .coordinate_device_control(&id)
+        .await
+        .map_err(not_found)?;
 
     state
         .device_set_scene(&device, &scene)
@@ -259,13 +262,7 @@ async fn activate_one_click(
         .ok_or_else(|| anyhow::anyhow!("didn't find item {name}"))
         .map_err(not_found)?;
 
-    let iot = state
-        .get_iot_client()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("AWS IoT client is not available"))
-        .map_err(generic)?;
-
-    iot.activate_one_click(item).await.map_err(generic)?;
+    state.activate_one_click(item).await.map_err(generic)?;
 
     Ok(response_with_code(StatusCode::OK, "ok"))
 }
@@ -299,6 +296,114 @@ fn build_router(state: StateHandle) -> Router {
         .route("/", get(redirect_to_index))
         .nest_service("/assets", ServeDir::new("assets"))
         .with_state(state)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn incomplete_light_metadata_does_not_cancel_a_pending_power_off() {
+    use crate::service::hass::tests::{assert_power_only_retry, dark_strip_left_lit};
+    let id = "AA:BB:CC:DD:EE:FF:42:2A";
+    for (control, expected) in [
+        ("brightness", "unexpected parameter type for brightness"),
+        ("rgb", "device has no colorRgb"),
+        ("kelvin", "device has no colorTemperatureK"),
+        ("on", "device has no powerSwitch"),
+        ("off", "device has no powerSwitch"),
+        (
+            "bad range",
+            "unexpected parameter type for colorTemperatureK",
+        ),
+        ("bad enum", "powerSwitch has no on/off"),
+    ] {
+        let (state, captured, fail_power) = dark_strip_left_lit().await;
+        let original = state.device_by_id(id).await.unwrap().video_power_off;
+        let instance = match control {
+            "bad range" => "colorTemperatureK",
+            "bad enum" => "powerSwitch",
+            _ => "brightness",
+        };
+        let info = serde_json::from_value(serde_json::json!({
+            "device":id, "sku":"H605C", "type":"devices.types.light",
+            "capabilities":[{"type":"devices.capabilities.range","instance":instance}]
+        }))
+        .unwrap();
+        state
+            .device_mut("H605C", id)
+            .await
+            .set_http_device_info(info);
+        let handle = State(state.clone());
+        let result = match control {
+            "brightness" => device_set_brightness(handle, Path((id.into(), 42))).await,
+            "rgb" => device_set_color(handle, Path((id.into(), "red".into()))).await,
+            "kelvin" | "bad range" => {
+                device_set_color_temperature(handle, Path((id.into(), 3000))).await
+            }
+            "on" | "bad enum" => device_power_on(handle, Path(id.into())).await,
+            _ => device_power_off(handle, Path(id.into())).await,
+        };
+        let body = axum::body::to_bytes(result.unwrap_err().into_body(), 4096)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert!(message.contains(expected), "{control}: {message}");
+        assert_power_only_retry(&state, &captured, &fail_power, original).await;
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unsupported_http_brightness_keeps_the_owed_power_off() {
+    use crate::service::device::VideoPowerOff;
+    let state = StateHandle::new(crate::service::state::State::new());
+    let fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+    let id = "AA:BB:CC:DD:EE:FF:42:2A";
+    let retry = VideoPowerOff::Retry(std::time::Instant::now());
+    {
+        let mut device = state.device_mut("H605C", id).await;
+        device.set_http_device_info(fixture.info.clone());
+        device.set_video_mode(false);
+        device.video_power_off = retry;
+    }
+    state.set_platform_client(fixture.client.clone()).await;
+    let response = device_set_brightness(State(state.clone()), Path((id.into(), 42)))
+        .await
+        .unwrap_err();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("no brightness"));
+    assert_eq!(state.device_by_id(id).await.unwrap().video_power_off, retry);
+}
+
+#[cfg(test)]
+async fn activate_and_read_error(state: StateHandle, name: String) -> Result<(), String> {
+    match activate_one_click(State(state), Path(name)).await {
+        Ok(response) => {
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(())
+        }
+        Err(response) => {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            Err(String::from_utf8_lossy(&body).into_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_strip_retry_is_cleared_by_its_own_http_shortcut_message() {
+    use crate::service::hass::tests::check_shortcut_clears_the_strips_it_reaches;
+    check_shortcut_clears_the_strips_it_reaches(activate_and_read_error).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_strip_keeps_its_retry_when_the_http_shortcut_stops_before_it() {
+    use crate::service::hass::tests::check_shortcut_stopped_before_a_late_strip;
+    check_shortcut_stopped_before_a_late_strip(activate_and_read_error).await;
 }
 
 #[cfg(test)]

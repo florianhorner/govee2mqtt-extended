@@ -2,7 +2,7 @@ use crate::ble::{Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumid
 use crate::lan_api::{DeviceColor, DeviceStatus};
 use crate::platform_api::from_json;
 use crate::service::device::Device;
-use crate::service::state::StateHandle;
+use crate::service::state::{Control, Dispatch, StateHandle};
 use crate::undoc_api::{ms_timestamp, DeviceEntry, LoginAccountResponse, ParsedOneClick};
 use crate::UndocApiArguments;
 use anyhow::Context;
@@ -53,6 +53,37 @@ impl IotClient {
         Ok(())
     }
 
+    pub async fn activate_one_click(&self, item: &ParsedOneClick) -> anyhow::Result<()> {
+        Dispatch::Untracked
+            .bind(self)
+            .activate_one_click(item)
+            .await
+    }
+}
+
+fn eligible_publication(topic: &str, payload_len: usize) -> bool {
+    !topic.is_empty()
+        && topic.len() <= u16::MAX as usize
+        && payload_len <= 268_435_455
+        && !topic.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '+' | '#' | '\u{fdd0}'..='\u{fdef}')
+                || c as u32 & 0xffff >= 0xfffe
+        })
+}
+
+impl Control<'_, IotClient> {
+    async fn publish_control(&self, topic: &str, payload: String) -> anyhow::Result<()> {
+        if eligible_publication(topic, payload.len()) {
+            self.dispatch.handoff(Some(topic)).await;
+        }
+        self.sender
+            .client
+            .publish(topic, payload, QoS::AtMostOnce, false)
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_power_state(&self, device: &DeviceEntry, on: bool) -> anyhow::Result<()> {
         log::trace!("set_power_state for {} to {on}", device.device);
         let device_topic = device.device_topic()?;
@@ -70,50 +101,44 @@ impl IotClient {
             _ => pwr(on, 1, 0),
         };
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "turn",
-                        "data": {
-                            "val": power_state,
-                        },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_power_state")?;
+        self.publish_control(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "turn",
+                    "data": {
+                        "val": power_state,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_power_state")?;
         Ok(())
     }
 
     pub async fn set_brightness(&self, device: &DeviceEntry, percent: u8) -> anyhow::Result<()> {
         log::trace!("set_brightness for {} to {percent}", device.device);
         let device_topic = device.device_topic()?;
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "brightness",
-                        "data": {
-                            "val": percent,
-                        },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_brightness")?;
+        self.publish_control(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "brightness",
+                    "data": {
+                        "val": percent,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_brightness")?;
         Ok(())
     }
 
@@ -125,30 +150,27 @@ impl IotClient {
         log::trace!("set_color_temperature for {} to {kelvin}", device.device);
         let device_topic = device.device_topic()?;
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "colorwc",
-                        "data": {
-                            "color": {
-                                "r": 0,
-                                "g": 0,
-                                "b": 0,
-                            },
-                            "colorTemInKelvin": kelvin,
+        self.publish_control(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "colorwc",
+                    "data": {
+                        "color": {
+                            "r": 0,
+                            "g": 0,
+                            "b": 0,
                         },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_color_temperature")?;
+                        "colorTemInKelvin": kelvin,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_color_temperature")?;
         Ok(())
     }
 
@@ -162,30 +184,27 @@ impl IotClient {
         log::trace!("set_color_rgb for {} to {r},{g},{b}", device.device);
         let device_topic = device.device_topic()?;
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "colorwc",
-                        "data": {
-                            "color":{
-                                "r": r,
-                                "g": g,
-                                "b": b,
-                            },
-                            "colorTemInKelvin": 0,
+        self.publish_control(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "colorwc",
+                    "data": {
+                        "color":{
+                            "r": r,
+                            "g": g,
+                            "b": b,
                         },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_color_rgb")?;
+                        "colorTemInKelvin": 0,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_color_rgb")?;
         Ok(())
     }
 
@@ -197,38 +216,29 @@ impl IotClient {
         log::trace!("send_real for {} to {commands:?}", device.device);
         let device_topic = device.device_topic()?;
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "ptReal",
-                        "data": {
-                            "command": commands,
-                        },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::send_real")?;
+        self.publish_control(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "ptReal",
+                    "data": {
+                        "command": commands,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::send_real")?;
         Ok(())
     }
 
     pub async fn activate_one_click(&self, item: &ParsedOneClick) -> anyhow::Result<()> {
         for entry in &item.entries {
             for command in &entry.msgs {
-                self.client
-                    .publish(
-                        entry.topic.as_str(),
-                        serde_json::to_string(command)?,
-                        QoS::AtMostOnce,
-                        false,
-                    )
+                self.publish_control(entry.topic.as_str(), serde_json::to_string(command)?)
                     .await
                     .context("sending OneClick")?;
             }
@@ -561,6 +571,43 @@ async fn run_iot_subscriber(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[tokio::test]
+    async fn publication_eligibility_matches_local_topic_rejections() {
+        let client = mosquitto_rs::Client::with_auto_id().unwrap();
+        let limit = format!("{}x", "é".repeat(32_767));
+        let too_long = "é".repeat(32_768);
+        for topic in [
+            "test/strip",
+            &limit,
+            "",
+            "test/+",
+            "#",
+            "a\0b",
+            "\u{1f}",
+            "\u{7f}",
+            "\u{9f}",
+            "\u{fdd0}",
+            "\u{fdef}",
+            "\u{fffe}",
+            "\u{10ffff}",
+            &too_long,
+        ] {
+            let eligible = topic == "test/strip" || topic == limit;
+            let error = client
+                .publish(topic, "{}", QoS::AtMostOnce, false)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string().contains("MOSQ_ERR_NO_CONN"),
+                eligible,
+                "{error}"
+            );
+            assert_eq!(eligible_publication(topic, 2), eligible);
+        }
+        assert!(eligible_publication("test", 268_435_455));
+        assert!(!eligible_publication("test", 268_435_456));
+    }
 
     #[test]
     fn purifier_mode_packet_does_not_turn_its_nightlight_off() {

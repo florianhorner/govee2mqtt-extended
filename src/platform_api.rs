@@ -6,6 +6,7 @@ use crate::sensitive::{
     should_log_sensitive_data,
 };
 use crate::service::state::sort_and_dedup_scenes;
+use crate::service::state::{Control, Dispatch};
 use crate::temperature::{TemperatureUnits, TemperatureValue};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
@@ -218,27 +219,43 @@ impl GoveeApiClient {
         capability: &DeviceCapability,
         value: V,
     ) -> anyhow::Result<ControlDeviceResponseCapability> {
-        let url = self.endpoint("/router/api/v1/device/control");
-        let request = ControlDeviceRequest {
-            request_id: request_id(),
-            payload: ControlDevicePayload {
-                sku: device.sku.to_string(),
-                device: device.device.to_string(),
-                capability: ControlDeviceCapability {
-                    kind: capability.kind.clone(),
-                    instance: capability.instance.to_string(),
-                    value: value.into(),
-                },
-            },
-        };
+        Dispatch::Untracked
+            .bind(self)
+            .control_device(device, capability, value)
+            .await
+    }
 
-        let resp: ControlDeviceResponse = self
-            .request_with_json_response(Method::POST, url, &request)
-            .await?;
+    pub async fn set_power_state(
+        &self,
+        device: &HttpDeviceInfo,
+        on: bool,
+    ) -> anyhow::Result<ControlDeviceResponseCapability> {
+        Dispatch::Untracked
+            .bind(self)
+            .set_power_state(device, on)
+            .await
+    }
 
-        log::info!("control_device result: {resp:?}");
+    pub async fn set_brightness(
+        &self,
+        device: &HttpDeviceInfo,
+        percent: u8,
+    ) -> anyhow::Result<ControlDeviceResponseCapability> {
+        Dispatch::Untracked
+            .bind(self)
+            .set_brightness(device, percent)
+            .await
+    }
 
-        Ok(resp.capability)
+    pub async fn set_color_temperature(
+        &self,
+        device: &HttpDeviceInfo,
+        kelvin: u32,
+    ) -> anyhow::Result<ControlDeviceResponseCapability> {
+        Dispatch::Untracked
+            .bind(self)
+            .set_color_temperature(device, kelvin)
+            .await
     }
 
     pub async fn get_device_state(
@@ -255,7 +272,7 @@ impl GoveeApiClient {
         };
 
         let resp: GetDeviceStateResponse = self
-            .request_with_json_response(Method::POST, url, &request)
+            .request_with_json_response(Method::POST, url, &request, Dispatch::Untracked)
             .await?;
 
         Ok(resp.payload)
@@ -290,7 +307,7 @@ impl GoveeApiClient {
                 };
 
                 let resp: GetDeviceScenesResponse = self
-                    .request_with_json_response(Method::POST, url, &request)
+                    .request_with_json_response(Method::POST, url, &request, Dispatch::Untracked)
                     .await?;
 
                 Ok(CacheComputeResult::Value(resp.payload.capabilities))
@@ -328,7 +345,7 @@ impl GoveeApiClient {
                 };
 
                 let resp: GetDeviceScenesResponse = self
-                    .request_with_json_response(Method::POST, url, &request)
+                    .request_with_json_response(Method::POST, url, &request, Dispatch::Untracked)
                     .await?;
 
                 Ok(CacheComputeResult::Value(resp.payload.capabilities))
@@ -453,6 +470,16 @@ impl GoveeApiClient {
         scene: &str,
         settings: MusicModeSettings,
     ) -> anyhow::Result<ControlDeviceResponseCapability> {
+        let (capability, value) = self.resolve_scene(device, scene, settings).await?;
+        self.control_device(device, &capability, value).await
+    }
+
+    pub(crate) async fn resolve_scene(
+        &self,
+        device: &HttpDeviceInfo,
+        scene: &str,
+        settings: MusicModeSettings,
+    ) -> anyhow::Result<(DeviceCapability, JsonValue)> {
         if scene.is_empty() {
             // Can't set no scene
             anyhow::bail!("Cannot set scene to no-scene");
@@ -461,7 +488,7 @@ impl GoveeApiClient {
         if let Some(music_mode) = scene.strip_prefix("Music: ") {
             if let Some(cap) = device.capability_by_instance("musicMode") {
                 if let Some(value) = build_music_mode_payload(cap, music_mode, settings) {
-                    return self.control_device(device, cap, value).await;
+                    return Ok((cap.clone(), value));
                 }
             }
         }
@@ -472,14 +499,46 @@ impl GoveeApiClient {
         if let Some((capability, value)) =
             scene_value_from_capabilities(&device.capabilities, scene)
         {
-            return self.control_device(device, capability, value).await;
+            return Ok((capability.clone(), value));
         }
 
         let caps = self.get_scene_caps(device).await?;
         if let Some((capability, value)) = scene_value_from_capabilities(&caps, scene) {
-            return self.control_device(device, capability, value).await;
+            return Ok((capability.clone(), value));
         }
         anyhow::bail!("Scene '{scene}' is not available for this device");
+    }
+}
+
+impl Control<'_, GoveeApiClient> {
+    pub async fn control_device<V: Into<JsonValue>>(
+        &self,
+        device: &HttpDeviceInfo,
+        capability: &DeviceCapability,
+        value: V,
+    ) -> anyhow::Result<ControlDeviceResponseCapability> {
+        let url = self.sender.endpoint("/router/api/v1/device/control");
+        let request = ControlDeviceRequest {
+            request_id: request_id(),
+            payload: ControlDevicePayload {
+                sku: device.sku.to_string(),
+                device: device.device.to_string(),
+                capability: ControlDeviceCapability {
+                    kind: capability.kind.clone(),
+                    instance: capability.instance.to_string(),
+                    value: value.into(),
+                },
+            },
+        };
+
+        let resp: ControlDeviceResponse = self
+            .sender
+            .request_with_json_response(Method::POST, url, &request, self.dispatch)
+            .await?;
+
+        log::info!("control_device result: {resp:?}");
+
+        Ok(resp.capability)
     }
 
     pub async fn set_target_temperature(
@@ -1444,15 +1503,18 @@ impl GoveeApiClient {
         method: Method,
         url: T,
         body: &B,
+        dispatch: Dispatch<'_>,
     ) -> anyhow::Result<R> {
-        let response = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
-            .build()?
+            .build()?;
+        let request = client
             .request(method, url)
             .header("Govee-API-Key", &self.key)
             .json(body)
-            .send()
-            .await?;
+            .build()?;
+        dispatch.handoff(None).await;
+        let response = client.execute(request).await?;
 
         http_response_body(response).await
     }

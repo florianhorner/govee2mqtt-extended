@@ -72,11 +72,12 @@ async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Res
     // <https://github.com/wez/govee2mqtt/issues/250>
     if let Some(lan_device) = &device.lan_device {
         if let Some(client) = state.get_lan_client().await {
+            let requested = std::time::Instant::now();
             if let Ok(status) = client.query_status_respecting_breaker(lan_device).await {
                 state
                     .device_mut(&lan_device.sku, &lan_device.device)
                     .await
-                    .set_lan_device_status(status);
+                    .set_lan_device_status_from_query(status, requested);
                 state.notify_of_state_change(&lan_device.device).await.ok();
             }
         }
@@ -327,13 +328,14 @@ impl ServeCommand {
                     let state = state.clone();
                     let client = client.clone();
                     tokio::spawn(async move {
+                        let requested = std::time::Instant::now();
                         if let Ok(status) =
                             client.query_status_respecting_breaker(&lan_device).await
                         {
                             state
                                 .device_mut(&lan_device.sku, &lan_device.device)
                                 .await
-                                .set_lan_device_status(status);
+                                .set_lan_device_status_from_query(status, requested);
 
                             log::trace!("LAN disco: update and notify {}", lan_device.device);
                             state.notify_of_state_change(&lan_device.device).await.ok();
