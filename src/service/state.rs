@@ -108,7 +108,7 @@ impl<'a> Dispatch<'a> {
             Self::Shortcut(state, targets) => {
                 let Some(topic) = topic else { return };
                 let mut devices = state.devices_by_id.lock().await;
-                for target in targets.iter().filter(|d| device_topic(d) == Some(topic)) {
+                for target in targets {
                     let Some(device) = devices.get_mut(&target.id) else {
                         continue;
                     };

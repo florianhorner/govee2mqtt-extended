@@ -4279,6 +4279,58 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn shortcut_uses_the_current_topic_of_each_permitted_device() {
+        use crate::service::device::VideoPowerOff;
+        let state = StateHandle::new(crate::service::state::State::new());
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(
+                Client::with_auto_id().unwrap(),
+            ))
+            .await;
+        let entry = |topic: &str| {
+            let mut entry = tv_backlight_undoc_entry();
+            entry.device_ext.device_settings.topic =
+                Some(serde_json::from_value(serde_json::json!(topic)).unwrap());
+            entry
+        };
+        {
+            let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
+            device.set_undoc_device_info(entry("test/a"), None);
+            device.video_power_off = VideoPowerOff::Retry(std::time::Instant::now());
+        }
+        let item = serde_json::from_value(serde_json::json!({
+            "name":"Test shortcut","entries":[
+                {"topic":"test/b","msgs":[{"value":1}]},
+                {"topic":"test/a","msgs":[{"value":2}]}
+            ]
+        }))
+        .unwrap();
+        let snapshot = state.device_by_id(TV_BACKLIGHT_ID).await.unwrap();
+        let permit = state.acquire_device_update_permit(&snapshot).await.unwrap();
+        let mut pending = std::pin::pin!(state.activate_one_click(&item));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("shortcut bypassed permit: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_undoc_device_info(entry("test/b"), None);
+        drop(permit);
+        let error = pending.await.unwrap_err();
+        assert!(error.to_string().contains("sending OneClick"));
+        assert_eq!(
+            state
+                .device_by_id(TV_BACKLIGHT_ID)
+                .await
+                .unwrap()
+                .video_power_off,
+            VideoPowerOff::Idle
+        );
+    }
+
+    #[tokio::test]
     async fn failed_request_build_keeps_the_retry_but_a_refused_control_supersedes_it() {
         use crate::service::device::VideoPowerOff;
         for malformed in [true, false] {
