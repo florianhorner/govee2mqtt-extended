@@ -2431,7 +2431,7 @@ pub(super) mod tests {
             .expect("an absent device is skipped, not an error");
     }
 
-    type CapturedPublishes = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+    pub(in crate::service) type CapturedPublishes = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
     /// Reads one MQTT packet: the first header byte and the packet body.
     fn read_mqtt_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
@@ -2457,7 +2457,7 @@ pub(super) mod tests {
     /// A minimal MQTT 3.1.1 broker for one client: it accepts the
     /// connection and records every PUBLISH as (topic, payload), so a test
     /// can see what the bridge actually sent to Home Assistant.
-    fn spawn_capturing_broker() -> (u16, CapturedPublishes) {
+    pub(in crate::service) fn spawn_capturing_broker() -> (u16, CapturedPublishes) {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake broker");
         let port = listener.local_addr().expect("fake broker address").port();
@@ -2513,7 +2513,11 @@ pub(super) mod tests {
     }
 
     /// Payloads published to `topic` so far, or after `wait` at most.
-    async fn payloads_on(captured: &CapturedPublishes, topic: &str, wait: Duration) -> Vec<String> {
+    pub(in crate::service) async fn payloads_on(
+        captured: &CapturedPublishes,
+        topic: &str,
+        wait: Duration,
+    ) -> Vec<String> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let seen: Vec<String> = captured
@@ -2573,7 +2577,7 @@ pub(super) mod tests {
     }
 
     /// A connected client of a fake broker, for the AWS IoT session of a test.
-    async fn connected_client(port: u16) -> Client {
+    pub(in crate::service) async fn connected_client(port: u16) -> Client {
         let client = Client::with_auto_id().expect("mosquitto client");
         client
             .connect("127.0.0.1", port.into(), Duration::from_secs(60), None)
@@ -2597,7 +2601,7 @@ pub(super) mod tests {
 
     /// The command Home Assistant sends to the Dream View Toggle's command
     /// topic, through the handler that serves it.
-    async fn dream_view_command(
+    pub(in crate::service) async fn dream_view_command(
         state: &StateHandle,
         id: &str,
         command: &str,
@@ -4173,6 +4177,256 @@ pub(super) mod tests {
         );
     }
 
+    /// The account entry of an H605C with the given device ID and IoT topic.
+    pub(in crate::service) fn iot_entry(id: &str, topic: &str) -> crate::undoc_api::DeviceEntry {
+        let mut entry = tv_backlight_undoc_entry();
+        entry.device = id.to_string();
+        entry.device_ext.device_settings.topic =
+            Some(serde_json::from_value(serde_json::json!(topic)).unwrap());
+        entry
+    }
+
+    pub(in crate::service) async fn poll_once<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+    ) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    /// Polls a shortcut that a held permit keeps waiting until it has chosen
+    /// its first set of devices, and returns that set.
+    pub(in crate::service) async fn first_shortcut_targets<T: std::fmt::Debug>(
+        state: &crate::service::state::State,
+        mut shortcut: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+    ) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let std::task::Poll::Ready(result) = poll_once(shortcut.as_mut()).await {
+                    panic!("the shortcut did not wait for the permit: {result:?}");
+                }
+                if let Some(targets) = state.shortcut_targets.lock().unwrap().clone() {
+                    return targets;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the shortcut chooses its devices")
+    }
+
+    /// The shortcut list is cached once per process, so tests that seed it
+    /// hold this until their handler has returned.
+    static SHORTCUT_LIST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    const SHORTCUT_STRIPS: [&str; 3] = [
+        "AA:BB:CC:DD:EE:FF:01:01",
+        TV_BACKLIGHT_ID,
+        "AA:BB:CC:DD:EE:FF:42:2B",
+    ];
+
+    /// Runs a cached shortcut for strips A and B through `activate` while A
+    /// is busy, with a power-off owed by A, B and the unrelated C. B's topic
+    /// becomes known either before the shortcut starts or while it waits.
+    async fn run_shortcut_for_two_strips<F, Fut>(activate: F, late: bool, connected: bool)
+    where
+        F: Fn(StateHandle, String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        use crate::cache::{cache_get, CacheComputeResult, CacheGetOptions};
+        use crate::service::device::VideoPowerOff;
+
+        let [a, b, c] = SHORTCUT_STRIPS;
+        let turn_on = serde_json::json!({"msg": {"cmd": "turn", "data": {"val": 1}}});
+        let _list = SHORTCUT_LIST.lock().await;
+        let mut list: crate::undoc_api::OneClickResponse =
+            crate::platform_api::from_json(include_str!("../../test-data/undoc-one-click.json"))
+                .unwrap();
+        let mut group = list.data.components.remove(1);
+        group.name = "Synthetic".to_string();
+        let one_click = &mut group.one_clicks[0];
+        one_click.name = "Batch".to_string();
+        let mut rule = one_click.iot_rules.remove(0);
+        rule.rule.truncate(1);
+        rule.rule[0].iot_msg = turn_on.clone();
+        one_click.iot_rules = [(a, "test/a"), (b, "test/b")]
+            .into_iter()
+            .map(|(id, topic)| {
+                let mut rule = rule.clone();
+                rule.device_obj.device = Some(id.to_string());
+                rule.device_obj.topic =
+                    Some(serde_json::from_value(serde_json::json!(topic)).unwrap());
+                rule
+            })
+            .collect();
+        crate::cache::invalidate_key("undoc-api", "one-click-shortcuts").unwrap();
+        cache_get(
+            CacheGetOptions {
+                topic: "undoc-api",
+                key: "one-click-shortcuts",
+                soft_ttl: Duration::from_secs(600),
+                hard_ttl: Duration::from_secs(900),
+                negative_ttl: Duration::from_secs(5),
+                allow_stale: true,
+            },
+            async { Ok(CacheComputeResult::Value(vec![group])) },
+        )
+        .await
+        .unwrap();
+
+        let (state, captured, fail_power) = dark_strip_left_lit().await;
+        for id in [a, c] {
+            let mut info = tv_backlight_info();
+            info.device = id.to_string();
+            let mut device = state.device_mut("H605C", id).await;
+            device.set_http_device_info(info);
+            device.set_video_mode(false);
+            device.video_power_off = VideoPowerOff::Retry(std::time::Instant::now());
+        }
+        for (id, topic) in [(a, "test/a"), (b, "test/b"), (c, "test/c")] {
+            if id != b || !late {
+                state
+                    .device_mut("H605C", id)
+                    .await
+                    .set_undoc_device_info(iot_entry(id, topic), None);
+            }
+        }
+        let power_offs = || async {
+            let mut found = vec![];
+            for id in SHORTCUT_STRIPS {
+                found.push(state.device_by_id(id).await.unwrap().video_power_off);
+            }
+            found
+        };
+        let owed = power_offs().await;
+        assert!(owed.iter().all(|p| matches!(p, VideoPowerOff::Retry(_))));
+
+        let (port, published) = spawn_capturing_broker();
+        let client = if connected {
+            connected_client(port).await
+        } else {
+            Client::with_auto_id().unwrap()
+        };
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(client))
+            .await;
+        state
+            .set_undoc_client(crate::undoc_api::GoveeUndocumentedApi::new("", ""))
+            .await;
+
+        let hold = |id: &'static str| {
+            let state = state.clone();
+            async move {
+                let device = state.device_by_id(id).await.unwrap();
+                state.acquire_device_update_permit(&device).await.unwrap()
+            }
+        };
+        let busy = hold(a).await;
+        let unreserved = if late { Some(hold(b).await) } else { None };
+        let mut shortcut = std::pin::pin!(activate(
+            state.clone(),
+            "One-Click: Synthetic: Batch".to_string()
+        ));
+        let targets = first_shortcut_targets(&state, shortcut.as_mut()).await;
+        assert_eq!(targets, if late { vec![a] } else { vec![a, b] });
+        if late {
+            state
+                .device_mut("H605C", b)
+                .await
+                .set_undoc_device_info(iot_entry(b, "test/b"), None);
+        }
+        assert_eq!(power_offs().await, owed);
+        assert!(published.lock().unwrap().is_empty());
+
+        drop(busy);
+        let result = tokio::time::timeout(Duration::from_secs(3), shortcut)
+            .await
+            .expect("the shortcut does not wait for a strip found later");
+        let sent = if connected {
+            result.unwrap();
+            payloads_on(&published, "test/b", Duration::from_secs(2)).await;
+            vec![
+                ("test/a".to_string(), turn_on.to_string()),
+                ("test/b".to_string(), turn_on.to_string()),
+            ]
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("sending OneClick"), "{error}");
+            vec![]
+        };
+        assert_eq!(*published.lock().unwrap(), sent);
+        let b_after = if connected {
+            VideoPowerOff::Idle
+        } else {
+            owed[1]
+        };
+        assert_eq!(
+            power_offs().await,
+            [VideoPowerOff::Idle, b_after, owed[2]],
+            "late: {late}"
+        );
+
+        drop(unreserved);
+        fail_power.store(false, std::sync::atomic::Ordering::SeqCst);
+        for id in [b, c] {
+            for _ in 0..2 {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    dream_view_command(&state, id, "OFF"),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            }
+        }
+        let switched_off = if connected { vec![c] } else { vec![b, c] };
+        assert_eq!(
+            platform_controls_after(&captured, 2),
+            vec![("powerSwitch".to_string(), serde_json::json!(0)); switched_off.len()]
+        );
+        let requests = captured.lock().unwrap();
+        assert_eq!(
+            requests[2..]
+                .iter()
+                .map(|request| request["payload"]["device"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            switched_off
+        );
+        assert_eq!(*published.lock().unwrap(), sent);
+    }
+
+    pub(in crate::service) async fn check_shortcut_clears_the_strips_it_reaches<F, Fut>(activate: F)
+    where
+        F: Fn(StateHandle, String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        for late in [false, true] {
+            run_shortcut_for_two_strips(&activate, late, true).await;
+        }
+    }
+
+    pub(in crate::service) async fn check_shortcut_stopped_before_a_late_strip<F, Fut>(activate: F)
+    where
+        F: Fn(StateHandle, String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        run_shortcut_for_two_strips(activate, true, false).await;
+    }
+
+    async fn activate_over_mqtt(state: StateHandle, name: String) -> Result<(), String> {
+        mqtt_oneclick(Payload(name), State(state))
+            .await
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    #[tokio::test]
+    async fn late_strip_retry_is_cleared_by_its_own_shortcut_message() {
+        check_shortcut_clears_the_strips_it_reaches(activate_over_mqtt).await;
+    }
+
+    #[tokio::test]
+    async fn late_strip_keeps_its_retry_when_the_shortcut_stops_before_it() {
+        check_shortcut_stopped_before_a_late_strip(activate_over_mqtt).await;
+    }
+
     #[tokio::test]
     async fn interrupted_shortcut_only_supersedes_attempted_topics() {
         use crate::service::device::VideoPowerOff;
@@ -4273,8 +4527,11 @@ pub(super) mod tests {
             payloads_on(&published, "test/a", Duration::from_secs(2)).await,
             [r#"{"value":1}"#]
         );
-        for id in [first, second] {
-            assert_eq!(state.device_by_id(id).await.unwrap().video_power_off, retry);
+        for (id, expected) in [(first, retry), (second, VideoPowerOff::Idle)] {
+            assert_eq!(
+                state.device_by_id(id).await.unwrap().video_power_off,
+                expected
+            );
         }
     }
 

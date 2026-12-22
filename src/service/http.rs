@@ -376,6 +376,37 @@ async fn unsupported_http_brightness_keeps_the_owed_power_off() {
 }
 
 #[cfg(test)]
+async fn activate_and_read_error(state: StateHandle, name: String) -> Result<(), String> {
+    match activate_one_click(State(state), Path(name)).await {
+        Ok(response) => {
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(())
+        }
+        Err(response) => {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            Err(String::from_utf8_lossy(&body).into_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_strip_retry_is_cleared_by_its_own_http_shortcut_message() {
+    use crate::service::hass::tests::check_shortcut_clears_the_strips_it_reaches;
+    check_shortcut_clears_the_strips_it_reaches(activate_and_read_error).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_strip_keeps_its_retry_when_the_http_shortcut_stops_before_it() {
+    use crate::service::hass::tests::check_shortcut_stopped_before_a_late_strip;
+    check_shortcut_stopped_before_a_late_strip(activate_and_read_error).await;
+}
+
+#[cfg(test)]
 #[test]
 fn test_build_router() {
     // axum has a history of chaning the URL syntax across

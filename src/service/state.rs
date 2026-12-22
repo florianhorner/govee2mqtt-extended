@@ -63,6 +63,8 @@ pub struct State {
     hass_client: Mutex<Option<HassClient>>,
     hass_discovery_prefix: Mutex<String>,
     temperature_scale: Mutex<TemperatureScale>,
+    #[cfg(test)]
+    pub(super) shortcut_targets: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 pub type StateHandle = Arc<State>;
@@ -71,7 +73,7 @@ pub type StateHandle = Arc<State>;
 pub(crate) enum Dispatch<'a> {
     Untracked,
     Device(&'a State, &'a str),
-    Shortcut(&'a State, &'a [Device]),
+    Shortcut(&'a State),
 }
 
 pub(crate) struct Control<'a, T> {
@@ -105,13 +107,9 @@ impl<'a> Dispatch<'a> {
                     supersede(device);
                 }
             }
-            Self::Shortcut(state, targets) => {
+            Self::Shortcut(state) => {
                 let Some(topic) = topic else { return };
-                let mut devices = state.devices_by_id.lock().await;
-                for target in targets {
-                    let Some(device) = devices.get_mut(&target.id) else {
-                        continue;
-                    };
+                for device in state.devices_by_id.lock().await.values_mut() {
                     if device_topic(device) == Some(topic) {
                         supersede(device);
                     }
@@ -267,11 +265,16 @@ impl State {
             })
             .collect();
         targets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        #[cfg(test)]
+        self.shortcut_targets
+            .lock()
+            .unwrap()
+            .replace(targets.iter().map(|device| device.id.clone()).collect());
         let mut permits = Vec::with_capacity(targets.len());
         for device in &targets {
             permits.push(self.acquire_device_update_permit(device).await?);
         }
-        Dispatch::Shortcut(self, &targets)
+        Dispatch::Shortcut(self)
             .bind(&iot)
             .activate_one_click(item)
             .await
@@ -1687,6 +1690,235 @@ mod tests {
             dispatch.handoff(None).await;
             dispatch.handoff(None).await;
             assert_eq!(state.device_by_id(id).await.unwrap().video_power_off, after);
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_for_a_shortcut_only_clears_matching_retries() {
+        use crate::service::hass::tests::iot_entry;
+        let state = State::new();
+        let started = Instant::now();
+        let retry = VideoPowerOff::Retry(started);
+        let sending = VideoPowerOff::Sending(started);
+        // Two strips stay listed under one topic when a refresh has moved it
+        // to another strip but the old entry has not been replaced.
+        let strips = [
+            ("01", Some("test/a"), retry, VideoPowerOff::Idle),
+            ("02", Some("test/a"), retry, VideoPowerOff::Idle),
+            ("03", Some("test/a"), sending, sending),
+            (
+                "04",
+                Some("test/a"),
+                VideoPowerOff::Idle,
+                VideoPowerOff::Idle,
+            ),
+            ("05", Some("test/b"), retry, retry),
+            ("06", None, retry, retry),
+        ]
+        .map(|(n, topic, before, after)| {
+            (format!("AA:BB:CC:DD:EE:FF:01:{n}"), topic, before, after)
+        });
+        for (id, topic, before, _) in &strips {
+            let mut device = state.device_mut("H605C", id).await;
+            if let Some(topic) = topic {
+                device.set_undoc_device_info(iot_entry(id, topic), None);
+            }
+            device.video_power_off = *before;
+        }
+        for topic in [None, Some("test/A"), Some("test/unknown")] {
+            Dispatch::Shortcut(&state).handoff(topic).await;
+            for (id, _, before, _) in &strips {
+                assert_eq!(
+                    state.device_by_id(id).await.unwrap().video_power_off,
+                    *before
+                );
+            }
+        }
+        Dispatch::Shortcut(&state).handoff(Some("test/a")).await;
+        for (id, _, _, after) in &strips {
+            assert_eq!(
+                state.device_by_id(id).await.unwrap().video_power_off,
+                *after
+            );
+        }
+        assert_eq!(state.devices().await.len(), strips.len());
+    }
+
+    /// Stops the shortcut between its two messages by queueing on the device
+    /// map right behind its first handoff.
+    #[tokio::test]
+    async fn strip_found_between_two_messages_is_cleared() {
+        use crate::service::hass::tests::{
+            connected_client, first_shortcut_targets, iot_entry, poll_once, spawn_capturing_broker,
+        };
+        let first = "AA:BB:CC:DD:EE:FF:01:01";
+        let late = "AA:BB:CC:DD:EE:FF:01:02";
+        let owed = VideoPowerOff::Retry(Instant::now());
+        for (messages, found_in_time) in
+            [(["test/b", "test/a"], false), (["test/a", "test/b"], true)]
+        {
+            let (port, _published) = spawn_capturing_broker();
+            let state = State::new();
+            state
+                .set_iot_client(IotClient::from_client(connected_client(port).await))
+                .await;
+            for id in [first, late] {
+                state.device_mut("H605C", id).await.video_power_off = owed;
+            }
+            state
+                .device_mut("H605C", first)
+                .await
+                .set_undoc_device_info(iot_entry(first, "test/a"), None);
+            let item = serde_json::from_value(serde_json::json!({
+                "name": "Test shortcut",
+                "entries": messages.map(|topic| serde_json::json!({"topic": topic, "msgs": [{"value": 1}]}))
+            }))
+            .unwrap();
+            let snapshot = state.device_by_id(first).await.unwrap();
+            let permit = state.acquire_device_update_permit(&snapshot).await.unwrap();
+            let mut shortcut = std::pin::pin!(state.activate_one_click(&item));
+            assert_eq!(
+                first_shortcut_targets(&state, shortcut.as_mut()).await,
+                [first]
+            );
+
+            let held = state.devices_by_id.lock().await;
+            drop(permit);
+            assert!(poll_once(shortcut.as_mut()).await.is_pending());
+            let mut between = std::pin::pin!(state.devices_by_id.lock());
+            assert!(poll_once(between.as_mut()).await.is_pending());
+            drop(held);
+            let discover = async {
+                let mut devices = between.await;
+                let expected = if messages[0] == "test/a" {
+                    VideoPowerOff::Idle
+                } else {
+                    owed
+                };
+                assert_eq!(devices[first].video_power_off, expected);
+                assert_eq!(devices[late].video_power_off, owed);
+                devices
+                    .get_mut(late)
+                    .unwrap()
+                    .set_undoc_device_info(iot_entry(late, "test/b"), None);
+            };
+            let (sent, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(shortcut, discover)
+            })
+            .await
+            .unwrap();
+            sent.unwrap();
+
+            let power_off = |id: &str| {
+                let id = id.to_string();
+                let state = &state;
+                async move { state.device_by_id(&id).await.unwrap().video_power_off }
+            };
+            assert_eq!(power_off(first).await, VideoPowerOff::Idle);
+            let expected = if found_in_time {
+                VideoPowerOff::Idle
+            } else {
+                owed
+            };
+            assert_eq!(power_off(late).await, expected, "{messages:?}");
+        }
+    }
+
+    /// A strip found while the shortcut waits is not reserved, so a power-off
+    /// it has already started keeps its own result.
+    #[tokio::test]
+    async fn late_strip_mid_power_off_keeps_its_own_result() {
+        use crate::service::hass::tests::{
+            connected_client, dark_strip_left_lit, dream_view_command, first_shortcut_targets,
+            iot_entry, payloads_on, poll_once, spawn_capturing_broker,
+        };
+        let first = "AA:BB:CC:DD:EE:FF:01:01";
+        let late = "AA:BB:CC:DD:EE:FF:42:2A";
+        for fails in [true, false] {
+            let (state, captured, fail_power) = dark_strip_left_lit().await;
+            fail_power.store(fails, std::sync::atomic::Ordering::SeqCst);
+            let (port, published) = spawn_capturing_broker();
+            state
+                .set_iot_client(IotClient::from_client(connected_client(port).await))
+                .await;
+            state
+                .device_mut("H605C", first)
+                .await
+                .set_undoc_device_info(iot_entry(first, "test/a"), None);
+            let item = serde_json::from_value(serde_json::json!({
+                "name": "Test shortcut", "entries": [
+                    {"topic": "test/a", "msgs": [{"value": 1}]},
+                    {"topic": "test/b", "msgs": [{"value": 2}]}
+                ]
+            }))
+            .unwrap();
+            let snapshot = state.device_by_id(first).await.unwrap();
+            let permit = state.acquire_device_update_permit(&snapshot).await.unwrap();
+            let mut shortcut = std::pin::pin!(state.activate_one_click(&item));
+            assert_eq!(
+                first_shortcut_targets(&state, shortcut.as_mut()).await,
+                [first]
+            );
+
+            let platform = state.platform_client.lock().await;
+            let mut off = std::pin::pin!(dream_view_command(&state, late, "OFF"));
+            let sending = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    assert!(poll_once(off.as_mut()).await.is_pending());
+                    let power_off = state.device_by_id(late).await.unwrap().video_power_off;
+                    if matches!(power_off, VideoPowerOff::Sending(_)) {
+                        return power_off;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(captured.lock().unwrap().len(), 2);
+
+            state
+                .device_mut("H605C", late)
+                .await
+                .set_undoc_device_info(iot_entry(late, "test/b"), None);
+            drop(permit);
+            tokio::time::timeout(Duration::from_secs(3), shortcut)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                payloads_on(&published, "test/b", Duration::from_secs(2)).await,
+                [r#"{"value":2}"#]
+            );
+            assert_eq!(
+                state.device_by_id(late).await.unwrap().video_power_off,
+                sending
+            );
+            assert_eq!(captured.lock().unwrap().len(), 2);
+
+            drop(platform);
+            let result = tokio::time::timeout(Duration::from_secs(3), off)
+                .await
+                .unwrap();
+            assert_eq!(result.is_err(), fails);
+            let VideoPowerOff::Sending(started) = sending else {
+                unreachable!()
+            };
+            assert_eq!(
+                state.device_by_id(late).await.unwrap().video_power_off,
+                if fails {
+                    VideoPowerOff::Retry(started)
+                } else {
+                    VideoPowerOff::Idle
+                }
+            );
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2]["payload"]["device"], late);
+            assert_eq!(
+                requests[2]["payload"]["capability"]["instance"],
+                "powerSwitch"
+            );
+            assert_eq!(requests[2]["payload"]["capability"]["value"], 0);
         }
     }
 
