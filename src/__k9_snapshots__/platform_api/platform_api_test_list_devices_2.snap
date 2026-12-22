@@ -1,6 +1,10 @@
 GetDevicesResponse {
-    code: 200,
-    message: "success",
+    code: Some(
+        200,
+    ),
+    message: Some(
+        "success",
+    ),
     data: [
         HttpDeviceInfo {
             sku: "H6072",

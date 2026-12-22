@@ -6,6 +6,7 @@ use crate::lan_api::{
 };
 use crate::platform_api::{
     DeviceCapability, DeviceCapabilityKind, DeviceType, GoveeApiClient, MusicModeSettings,
+    FIVE_MINUTES,
 };
 use crate::service::coordinator::Coordinator;
 use crate::service::device::{Device, PendingColor, VideoPowerOff};
@@ -14,6 +15,7 @@ use crate::service::iot::IotClient;
 use crate::temperature::{TemperatureScale, TemperatureValue};
 use crate::undoc_api::{GoveeUndocumentedApi, ParsedOneClick};
 use anyhow::Context;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -39,6 +41,7 @@ pub struct SceneCatalogCategory {
 pub struct SceneCatalogCache {
     /// Platform-capability fingerprint at fetch time. Used to detect when platform
     /// device metadata has arrived/changed so a cached catalog can be refreshed.
+    /// `None` for a catalog that lacks the DIY scenes because their request failed.
     pub platform_signature: Option<String>,
     pub categories: Vec<SceneCatalogCategory>,
 }
@@ -991,9 +994,15 @@ impl State {
                 return Ok(cached.categories.clone());
             }
         }
+        if device.diy_scenes_retry_at.is_some() {
+            // The next attempt waits again, however this one ends.
+            self.device_mut(&device.sku, &device.id)
+                .await
+                .diy_scenes_retry_at = Some(Utc::now() + FIVE_MINUTES);
+        }
 
-        let mut catalog = match self.fetch_scene_catalog(&device).await {
-            Ok(catalog) => catalog,
+        let (mut catalog, complete) = match self.fetch_scene_catalog(&device).await {
+            Ok(fetched) => fetched,
             Err(err) => {
                 if let Some(cached) = cached {
                     log::warn!(
@@ -1017,6 +1026,9 @@ impl State {
         // icons/hints — so a refresh never drops controllable scenes or their media.)
         if let Some(cached) = &cached {
             if catalog.categories.is_empty() && !cached.categories.is_empty() {
+                if device.scene_catalog_lacks_diy() {
+                    return Ok(cached.categories.clone());
+                }
                 catalog.categories = cached.categories.clone();
             }
         }
@@ -1025,20 +1037,37 @@ impl State {
         // check stabilizes. A still-empty result is left uncached so a device whose
         // metadata hasn't loaded yet isn't pinned to "no scenes".
         if !catalog.categories.is_empty() {
-            self.device_mut(&device.sku, &device.id)
-                .await
-                .set_scene_catalog(catalog.clone());
+            let mut device = self.device_mut(&device.sku, &device.id).await;
+            device.diy_scenes_retry_at = (!complete).then(|| Utc::now() + FIVE_MINUTES);
+            if !complete {
+                // A catalog that lacks its DIY scenes does not replace a complete one,
+                // not even one that another request stored in the meantime.
+                let current = device.scene_catalog_cache();
+                if let Some(current) = current.filter(|c| c.platform_signature.is_some()) {
+                    let mut categories = current.categories.clone();
+                    retain_executable_scenes(&mut categories);
+                    if !categories.is_empty() {
+                        return Ok(categories);
+                    }
+                }
+            }
+            device.set_scene_catalog(catalog.clone());
         }
 
         Ok(catalog.categories)
     }
 
-    /// Fetches the scene catalog from the Govee API (no caching).
-    async fn fetch_scene_catalog(&self, device: &Device) -> anyhow::Result<SceneCatalogCache> {
+    /// Fetches the scene catalog from the Govee API (no caching), and whether it is
+    /// complete: `false` while the DIY scenes are missing because their request failed.
+    async fn fetch_scene_catalog(
+        &self,
+        device: &Device,
+    ) -> anyhow::Result<(SceneCatalogCache, bool)> {
         let platform_client = self.get_platform_client().await;
-        let platform_signature = platform_client
+        let mut platform_signature = platform_client
             .as_ref()
             .and_then(|_| scene_platform_signature(device));
+        let mut complete = true;
 
         // Platform API is the authoritative set of controllable scene names but carries
         // no icons/hints. When it returns names, use them as the spine and enrich each
@@ -1048,16 +1077,22 @@ impl State {
         // alone: it never hides a controllable scene and never loses a thumbnail that exists.
         if let Some(client) = platform_client {
             if let Some(info) = &device.http_device_info {
-                let names = sort_and_dedup_scenes(client.list_scene_names(info).await?);
+                let (names, all_listed) = client.scene_names(info).await?;
+                if !all_listed {
+                    complete = false;
+                    platform_signature = None;
+                }
+                let names = sort_and_dedup_scenes(names);
                 if !names.is_empty() {
                     let media = scene_media_by_name(&device.sku).await;
-                    return Ok(SceneCatalogCache {
+                    let catalog = SceneCatalogCache {
                         platform_signature,
                         categories: vec![SceneCatalogCategory {
                             name: "All".to_string(),
                             scenes: enrich_scene_names(names, &media),
                         }],
-                    });
+                    };
+                    return Ok((catalog, complete));
                 }
             }
         }
@@ -1105,10 +1140,11 @@ impl State {
                 });
             }
         }
-        Ok(SceneCatalogCache {
+        let catalog = SceneCatalogCache {
             platform_signature,
             categories: result,
-        })
+        };
+        Ok((catalog, complete))
     }
 
     async fn should_refresh_scene_catalog(
@@ -1118,6 +1154,10 @@ impl State {
     ) -> bool {
         if self.get_platform_client().await.is_none() {
             return false;
+        }
+
+        if let Some(retry_at) = device.diy_scenes_retry_at {
+            return Utc::now() >= retry_at;
         }
 
         let current_signature = scene_platform_signature(device);
@@ -2613,6 +2653,101 @@ mod tests {
         assert_executable_scene_catalog(&cached.categories);
         assert_eq!(cached.platform_signature, scene_platform_signature(&device));
         assert!(!state.should_refresh_scene_catalog(&canonical, cached).await);
+    }
+
+    #[tokio::test]
+    async fn scenes_without_their_diy_list_are_served_until_it_is_back() {
+        use crate::platform_api::test::{refusal, scene_reply, ReplyServer, DIY_SCENES, SCENES};
+
+        let server = ReplyServer::new().await;
+        let fixture = SceneCatalogFixture::answered_by(&server).await;
+        let (state, device) = state_with_scene_fixture(&fixture).await;
+        server.reply(SCENES, scene_reply(&["Bonfire"]));
+        server.reply(DIY_SCENES, refusal("devices not exist"));
+        assert_eq!(
+            state.device_list_scenes(&device).await.unwrap(),
+            vec!["Bonfire"]
+        );
+
+        fixture.forget_scene_lists();
+        server.reply(DIY_SCENES, scene_reply(&["Mine"]));
+        assert_eq!(
+            state.device_list_scenes(&device).await.unwrap(),
+            vec!["Bonfire"],
+            "no new request with every use"
+        );
+        let let_retry_time_pass = || async {
+            let mut device = state.device_mut(&device.sku, &device.id).await;
+            assert!(device.diy_scenes_retry_at > Some(Utc::now()));
+            device.diy_scenes_retry_at = Some(Utc::now());
+        };
+        let_retry_time_pass().await;
+        server.reply(SCENES, scene_reply(&[]));
+        server.reply(DIY_SCENES, scene_reply(&[]));
+        assert_eq!(
+            state.device_list_scenes(&device).await.unwrap(),
+            vec!["Bonfire"],
+            "an empty answer keeps the scenes, but not for good"
+        );
+
+        fixture.forget_scene_lists();
+        server.reply(SCENES, scene_reply(&["Bonfire"]));
+        server.reply(DIY_SCENES, scene_reply(&["Mine"]));
+        let_retry_time_pass().await;
+        let complete = vec!["Bonfire", "Mine"];
+        assert_eq!(
+            state.device_list_scenes(&device).await.unwrap(),
+            complete,
+            "the list without DIY scenes must not stay until a restart"
+        );
+
+        // Changed metadata makes the bridge fetch the list again. Without its
+        // DIY scenes the new one must not replace the complete one.
+        fixture.forget_scene_lists();
+        server.reply(DIY_SCENES, refusal("devices not exist"));
+        let mut info = fixture.info.clone();
+        info.capabilities.push(dynamic_scene_capability("snapshot"));
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_http_device_info(info);
+        for _ in 0..2 {
+            assert_eq!(state.device_list_scenes(&device).await.unwrap(), complete);
+            let_retry_time_pass().await;
+        }
+
+        // The other scenes can fail as well by then. That attempt must not be
+        // repeated with every use either.
+        fixture.forget_scene_lists();
+        server.reply(SCENES, scene_reply(&[]));
+        assert_eq!(state.device_list_scenes(&device).await.unwrap(), complete);
+        let_retry_time_pass().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_list_without_diy_scenes_does_not_replace_a_complete_one() {
+        use crate::platform_api::test::{refusal, scene_reply, ReplyServer, DIY_SCENES, SCENES};
+
+        let server = ReplyServer::new().await;
+        let fixture = SceneCatalogFixture::answered_by(&server).await;
+        let (state, device) = state_with_scene_fixture(&fixture).await;
+        server.reply(SCENES, scene_reply(&["Bonfire"]));
+        server.reply(DIY_SCENES, refusal("devices not exist"));
+
+        let no_replies = server.gate.lock().await;
+        let another_request = async {
+            let complete = test_scene_catalog_cache(scene_platform_signature(&device), "Mine");
+            state
+                .device_mut(&device.sku, &device.id)
+                .await
+                .set_scene_catalog(complete);
+            drop(no_replies);
+        };
+        let (late, ()) = tokio::join!(state.device_list_scenes(&device), another_request);
+
+        assert_eq!(late.unwrap(), vec!["Mine"]);
+        let device = state.device_by_id(&device.id).await.unwrap();
+        assert_eq!(device.cached_scene_names(), vec!["Mine"]);
     }
 
     #[tokio::test]

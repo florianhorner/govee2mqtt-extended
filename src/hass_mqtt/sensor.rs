@@ -517,7 +517,11 @@ impl EntityInstance for SceneInfoSensor {
                 .device_list_scenes_categorized(&device)
                 .await
                 .unwrap_or_default();
-            if !catalog.is_empty() {
+            // This topic is not sent again when the DIY scenes are back, so a catalog
+            // without them must not replace a complete one that is retained there.
+            let device = self.state.device_by_id(&self.device_id).await;
+            let lacks_diy = device.is_some_and(|device| device.scene_catalog_lacks_diy());
+            if !catalog.is_empty() && !lacks_diy {
                 let catalog_topic = format!("gv2mqtt/{}/scene-catalog", self.device_topic_id);
                 if let Err(err) = client.publish_obj_retained(&catalog_topic, &catalog).await {
                     log::warn!("Failed to publish scene catalog: {err:#}");

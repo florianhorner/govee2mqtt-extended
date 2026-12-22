@@ -2534,6 +2534,49 @@ pub(super) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_scene_catalog_without_its_diy_scenes_is_not_retained() {
+        use crate::platform_api::test::{
+            refusal, scene_reply, ReplyServer, SceneCatalogFixture, DIY_SCENES, SCENES,
+        };
+        let (port, published) = spawn_capturing_broker();
+        let hass = client_connected_to(port).await;
+        let server = ReplyServer::new().await;
+        let mut fixture = SceneCatalogFixture::answered_by(&server).await;
+        let color = serde_json::json!({"type": "devices.capabilities.color_setting", "instance": "colorRgb"});
+        fixture
+            .info
+            .capabilities
+            .push(serde_json::from_value(color).unwrap());
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .set_hass_disco_prefix("homeassistant".to_string())
+            .await;
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+
+        server.reply(SCENES, scene_reply(&["Bonfire"]));
+        for diy in [refusal("devices not exist"), scene_reply(&["Mine"])] {
+            fixture.forget_scene_lists();
+            state.clear_scene_catalogs().await;
+            server.reply(DIY_SCENES, diy);
+            hass.publish_device_discovery(&device, &state, true, false)
+                .await
+                .unwrap();
+        }
+
+        let topic = format!("gv2mqtt/{}/scene-catalog", topic_safe_id(&device));
+        let retained = payloads_on(&published, &topic, Duration::from_secs(5)).await;
+        assert_eq!(retained.len(), 1, "{retained:?}");
+        assert!(retained[0].contains("Mine"), "{retained:?}");
+    }
+
     const TV_BACKLIGHT_ID: &str = "AA:BB:CC:DD:EE:FF:42:2A";
 
     fn dream_view_capability() -> DeviceCapability {
