@@ -12,7 +12,7 @@ use crate::service::device::{Device, PendingColor, VideoPowerOff};
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
 use crate::temperature::{TemperatureScale, TemperatureValue};
-use crate::undoc_api::GoveeUndocumentedApi;
+use crate::undoc_api::{GoveeUndocumentedApi, ParsedOneClick};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -198,6 +198,45 @@ impl State {
         }
     }
 
+    pub(super) async fn activate_one_click(&self, item: &ParsedOneClick) -> anyhow::Result<()> {
+        let iot = self
+            .get_iot_client()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("AWS IoT client is not available"))?;
+        let mut targets: Vec<_> = self
+            .devices_by_id
+            .lock()
+            .await
+            .values()
+            .filter_map(|device| {
+                let topic = device
+                    .undoc_device_info
+                    .as_ref()?
+                    .entry
+                    .device_topic()
+                    .ok()?;
+                item.entries
+                    .iter()
+                    .any(|entry| !entry.msgs.is_empty() && entry.topic.as_str() == topic)
+                    .then(|| device.clone())
+            })
+            .collect();
+        targets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let mut permits = Vec::with_capacity(targets.len());
+        for device in &targets {
+            permits.push(self.acquire_device_update_permit(device).await?);
+        }
+        {
+            let mut devices = self.devices_by_id.lock().await;
+            for device in &targets {
+                if let Some(stored) = devices.get_mut(&device.id) {
+                    stored.video_power_off = VideoPowerOff::Idle;
+                }
+            }
+        }
+        iot.activate_one_click(item).await
+    }
+
     pub(super) async fn coordinate_device_control(
         self: &Arc<Self>,
         label: &str,
@@ -343,6 +382,7 @@ impl State {
                 self.device_mut(&device.sku, &device.id)
                     .await
                     .note_platform_poll_attempt();
+                let requested = Instant::now();
                 let http_state = client
                     .get_device_state(info)
                     .await
@@ -351,7 +391,7 @@ impl State {
 
                 {
                     let mut device = self.device_mut(&device.sku, &device.id).await;
-                    device.set_http_device_state(http_state);
+                    device.set_http_device_state_from_poll(http_state, requested);
                     device.note_platform_poll_success();
                 }
                 self.notify_of_state_change(&device.id)
@@ -386,11 +426,12 @@ impl State {
             Some(client) => {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Instant::now() <= deadline {
+                    let requested = Instant::now();
                     let status = client.query_status(device).await?;
                     let accepted = (acceptor)(&status);
                     self.device_mut(&device.sku, &device.device)
                         .await
-                        .set_lan_device_status(status);
+                        .set_lan_device_status_from_query(status, requested);
                     if accepted {
                         return Ok(true);
                     }
@@ -1210,8 +1251,8 @@ impl State {
     pub async fn device_leave_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let stored = self.device_by_id(&device.id).await;
         let current = stored.as_ref().unwrap_or(device);
-        let retry_power_off =
-            current.video_mode() == Some(false) && current.video_power_off == VideoPowerOff::Retry;
+        let retry_power_off = current.video_mode() == Some(false)
+            && matches!(current.video_power_off, VideoPowerOff::Retry(_));
         if current.video_mode() == Some(false) && !retry_power_off {
             log::info!("{device} is recorded as out of video mode; nothing to send");
             return Ok(());
@@ -1298,7 +1339,7 @@ impl State {
         let restore_power = was_powered_off || retry_power_off;
         {
             let mut stored = self.device_mut(&device.sku, &device.id).await;
-            if retry_power_off && stored.video_power_off != VideoPowerOff::Retry {
+            if retry_power_off && !matches!(stored.video_power_off, VideoPowerOff::Retry(_)) {
                 return Ok(());
             }
             if colour_written.is_ok() && !retry_power_off {
@@ -1306,7 +1347,7 @@ impl State {
                 stored.set_video_mode(false);
             }
             if restore_power && stored.video_mode() == Some(false) {
-                stored.video_power_off = VideoPowerOff::Sending;
+                stored.video_power_off = VideoPowerOff::Sending(Instant::now());
             }
         }
 
@@ -1318,14 +1359,25 @@ impl State {
                 self.record_power_command(device, false).await;
             }
             sent
+        } else if let Some(lan) = &target.lan_device {
+            async {
+                lan.send_turn(false).await?;
+                let off = self.read_lan_status(lan, |status| !status.on).await?;
+                anyhow::ensure!(
+                    off,
+                    "LAN power-off was not confirmed when leaving video mode"
+                );
+                Ok(())
+            }
+            .await
         } else {
             self.device_power_on(target, false).await
         };
         if restore_power {
             let mut stored = self.device_mut(&device.sku, &device.id).await;
-            if stored.video_power_off == VideoPowerOff::Sending {
+            if let VideoPowerOff::Sending(started) = stored.video_power_off {
                 stored.video_power_off = if restored_power.is_err() {
-                    VideoPowerOff::Retry
+                    VideoPowerOff::Retry(started)
                 } else {
                     VideoPowerOff::Idle
                 };

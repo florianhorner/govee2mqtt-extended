@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::Instant;
 
 /// A colour or colour temperature the bridge sent over the Platform API or
 /// AWS IoT, which the device has not necessarily reported back yet.
@@ -25,8 +26,17 @@ pub enum PendingColor {
 pub(super) enum VideoPowerOff {
     #[default]
     Idle,
-    Sending,
-    Retry,
+    Sending(Instant),
+    Retry(Instant),
+}
+
+impl VideoPowerOff {
+    fn predates(self, requested: Instant) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Sending(started) | Self::Retry(started) => requested > started,
+        }
+    }
 }
 
 /// The newest of several observation times.
@@ -331,7 +341,15 @@ impl Device {
 
     /// Update the LAN device status information
     pub fn set_lan_device_status(&mut self, status: LanDeviceStatus) -> bool {
-        if !status.on {
+        self.set_lan_device_status_from_query(status, Instant::now())
+    }
+
+    pub(crate) fn set_lan_device_status_from_query(
+        &mut self,
+        status: LanDeviceStatus,
+        requested: Instant,
+    ) -> bool {
+        if !status.on && self.video_power_off.predates(requested) {
             self.video_power_off = VideoPowerOff::Idle;
         }
         let changed = self
@@ -371,8 +389,17 @@ impl Device {
         self.last_http_device_update.replace(Utc::now());
     }
 
+    #[cfg(test)]
     pub fn set_http_device_state(&mut self, state: HttpDeviceState) {
-        if self.video_power_off != VideoPowerOff::Idle
+        self.set_http_device_state_from_poll(state, Instant::now());
+    }
+
+    pub(super) fn set_http_device_state_from_poll(
+        &mut self,
+        state: HttpDeviceState,
+        requested: Instant,
+    ) {
+        if self.video_power_off.predates(requested)
             && state
                 .capability_by_instance("powerSwitch")
                 .is_some_and(|cap| cap.state["value"] == 0)
