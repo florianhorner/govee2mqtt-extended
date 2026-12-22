@@ -192,7 +192,7 @@ impl State {
         Ok(control)
     }
 
-    pub(super) async fn supersede_video_power_off(&self, control: &Coordinator) {
+    pub(super) async fn supersede_video_power_off(&self, control: &Device) {
         if let Some(stored) = self.devices_by_id.lock().await.get_mut(&control.id) {
             stored.video_power_off = VideoPowerOff::Idle;
         }
@@ -237,7 +237,7 @@ impl State {
         iot.activate_one_click(item).await
     }
 
-    pub(super) async fn coordinate_device_control(
+    pub(crate) async fn coordinate_device_control(
         self: &Arc<Self>,
         label: &str,
     ) -> anyhow::Result<Coordinator> {
@@ -1098,9 +1098,9 @@ impl State {
                         // touching the canonical device map on this hot path.
                         MusicModeSettings::default()
                     };
-                    client
-                        .set_scene_by_name_with_music_settings(info, scene, settings)
-                        .await?;
+                    let (capability, value) = client.resolve_scene(info, scene, settings).await?;
+                    self.supersede_video_power_off(device).await;
+                    client.control_device(info, &capability, value).await?;
                     self.record_active_scene(device, Some(scene)).await?;
                     return Ok(());
                 }
@@ -1109,7 +1109,9 @@ impl State {
 
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} to scene {scene}");
-            lan_dev.set_scene_by_name(scene).await?;
+            let encoded = lan_dev.encode_scene_by_name(scene).await?;
+            self.supersede_video_power_off(device).await;
+            lan_dev.send_real(encoded).await?;
 
             self.record_active_scene(device, Some(scene)).await?;
             return Ok(());

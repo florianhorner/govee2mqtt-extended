@@ -453,6 +453,16 @@ impl GoveeApiClient {
         scene: &str,
         settings: MusicModeSettings,
     ) -> anyhow::Result<ControlDeviceResponseCapability> {
+        let (capability, value) = self.resolve_scene(device, scene, settings).await?;
+        self.control_device(device, &capability, value).await
+    }
+
+    pub(crate) async fn resolve_scene(
+        &self,
+        device: &HttpDeviceInfo,
+        scene: &str,
+        settings: MusicModeSettings,
+    ) -> anyhow::Result<(DeviceCapability, JsonValue)> {
         if scene.is_empty() {
             // Can't set no scene
             anyhow::bail!("Cannot set scene to no-scene");
@@ -461,7 +471,7 @@ impl GoveeApiClient {
         if let Some(music_mode) = scene.strip_prefix("Music: ") {
             if let Some(cap) = device.capability_by_instance("musicMode") {
                 if let Some(value) = build_music_mode_payload(cap, music_mode, settings) {
-                    return self.control_device(device, cap, value).await;
+                    return Ok((cap.clone(), value));
                 }
             }
         }
@@ -472,12 +482,12 @@ impl GoveeApiClient {
         if let Some((capability, value)) =
             scene_value_from_capabilities(&device.capabilities, scene)
         {
-            return self.control_device(device, capability, value).await;
+            return Ok((capability.clone(), value));
         }
 
         let caps = self.get_scene_caps(device).await?;
         if let Some((capability, value)) = scene_value_from_capabilities(&caps, scene) {
-            return self.control_device(device, capability, value).await;
+            return Ok((capability.clone(), value));
         }
         anyhow::bail!("Scene '{scene}' is not available for this device");
     }

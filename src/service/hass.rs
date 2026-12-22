@@ -772,7 +772,7 @@ fn compute_scene_cycle_index(
 /// Shared logic for scene next/prev cycling
 async fn scene_cycle(state: &StateHandle, id: &str, direction: i32) -> anyhow::Result<()> {
     // Acquire Coordinator first to prevent races with concurrent scene changes
-    let coord = state.resolve_device_for_control(id).await?;
+    let coord = state.coordinate_device_control(id).await?;
 
     let catalog = state.device_list_scenes_categorized(&coord).await?;
     let flat: Vec<String> = catalog
@@ -838,8 +838,8 @@ async fn mqtt_light_command(
         true
     } else if command.brightness.is_some() {
         device.supports_brightness()
-    } else if let Some(effect) = &command.effect {
-        !effect.is_empty()
+    } else if command.effect.is_some() {
+        false
     } else if command.color.is_some() {
         device.supports_rgb()
     } else if command.color_temp.is_some() {
@@ -4640,6 +4640,68 @@ mod tests {
         assert_eq!(
             platform_controls_after(&captured, 2),
             [("powerSwitch".to_string(), serde_json::json!(0))]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_dream_view_on_supersedes_the_retry_even_without_a_session() {
+        let (state, captured, fail_power) = dark_strip_left_lit().await;
+        let error = dream_view_command(&state, TV_BACKLIGHT_ID, "ON")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no session or no account"));
+        fail_power.store(false, std::sync::atomic::Ordering::SeqCst);
+        dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+            .await
+            .unwrap();
+        assert_eq!(platform_controls_after(&captured, 2), []);
+    }
+
+    #[tokio::test]
+    async fn unavailable_effect_and_scene_select_keep_the_owed_power_off() {
+        let fixture =
+            crate::platform_api::test::SceneCatalogFixture::new(&["Aurora"], vec![]).await;
+        let (state, captured, fail_power) = dark_strip_left_lit().await;
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_http_device_info(fixture.info.clone());
+        let params = || {
+            Params(IdParameter {
+                id: TV_BACKLIGHT_ID.into(),
+            })
+        };
+        let effect = mqtt_light_command(
+            Payload(r#"{"state":"ON","effect":"Missing"}"#.into()),
+            params(),
+            State(state.clone()),
+        )
+        .await
+        .unwrap_err();
+        let select = crate::hass_mqtt::select::mqtt_set_mode_scene(
+            Payload("Missing".into()),
+            params(),
+            State(state.clone()),
+        )
+        .await
+        .unwrap_err();
+        for error in [effect, select] {
+            assert!(
+                format!("{error:#}").contains("not available for this device"),
+                "{error:#}"
+            );
+        }
+        state
+            .device_mut("H605C", TV_BACKLIGHT_ID)
+            .await
+            .set_http_device_info(tv_backlight_info());
+        fail_power.store(false, std::sync::atomic::Ordering::SeqCst);
+        dream_view_command(&state, TV_BACKLIGHT_ID, "OFF")
+            .await
+            .unwrap();
+        assert_eq!(
+            platform_controls_after(&captured, 2),
+            [("powerSwitch".into(), serde_json::json!(0))]
         );
     }
 

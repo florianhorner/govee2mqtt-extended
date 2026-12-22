@@ -559,7 +559,7 @@ impl LanDevice {
         .await
     }
 
-    pub async fn set_scene_by_name(&self, scene_name: &str) -> anyhow::Result<()> {
+    pub async fn encode_scene_by_name(&self, scene_name: &str) -> anyhow::Result<Vec<String>> {
         for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
             for scene in category.scenes {
                 for effect in scene.light_effects {
@@ -573,7 +573,7 @@ impl LanDevice {
                             "sending scene packet {encoded:x?} for {scene_name}, code {}",
                             effect.scene_code
                         );
-                        return self.send_real(encoded).await;
+                        return Ok(encoded);
                     }
                 }
             }

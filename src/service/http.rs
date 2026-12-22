@@ -142,7 +142,13 @@ async fn device_set_brightness(
     State(state): State<StateHandle>,
     Path((id, level)): Path<(String, u8)>,
 ) -> Result<Response, Response> {
-    let device = resolve_device_for_control(&state, &id).await?;
+    let device = state
+        .coordinate_device_control(&id)
+        .await
+        .map_err(not_found)?;
+    if device.supports_brightness() {
+        state.supersede_video_power_off(&device).await;
+    }
 
     state
         .device_set_brightness(&device, level)
@@ -191,7 +197,10 @@ async fn device_set_scene(
     State(state): State<StateHandle>,
     Path((id, scene)): Path<(String, String)>,
 ) -> Result<Response, Response> {
-    let device = resolve_device_for_control(&state, &id).await?;
+    let device = state
+        .coordinate_device_control(&id)
+        .await
+        .map_err(not_found)?;
 
     state
         .device_set_scene(&device, &scene)
@@ -293,6 +302,31 @@ fn build_router(state: StateHandle) -> Router {
         .route("/", get(redirect_to_index))
         .nest_service("/assets", ServeDir::new("assets"))
         .with_state(state)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unsupported_http_brightness_keeps_the_owed_power_off() {
+    use crate::service::device::VideoPowerOff;
+    let state = StateHandle::new(crate::service::state::State::new());
+    let fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+    let id = "AA:BB:CC:DD:EE:FF:42:2A";
+    let retry = VideoPowerOff::Retry(std::time::Instant::now());
+    {
+        let mut device = state.device_mut("H605C", id).await;
+        device.set_http_device_info(fixture.info.clone());
+        device.set_video_mode(false);
+        device.video_power_off = retry;
+    }
+    state.set_platform_client(fixture.client.clone()).await;
+    let response = device_set_brightness(State(state.clone()), Path((id.into(), 42)))
+        .await
+        .unwrap_err();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("no brightness"));
+    assert_eq!(state.device_by_id(id).await.unwrap().video_power_off, retry);
 }
 
 #[cfg(test)]
