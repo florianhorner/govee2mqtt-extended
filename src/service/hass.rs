@@ -4309,7 +4309,10 @@ pub(super) mod tests {
             .set_iot_client(crate::service::iot::IotClient::from_client(client))
             .await;
         state
-            .set_undoc_client(crate::undoc_api::GoveeUndocumentedApi::new("", ""))
+            .set_undoc_client(crate::undoc_api::GoveeUndocumentedApi::new(
+                "",
+                uuid::Uuid::new_v4().to_string(),
+            ))
             .await;
 
         let hold = |id: &'static str| {
