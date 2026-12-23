@@ -21,9 +21,7 @@ use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
 use crate::platform_api::{from_json, DeviceType};
 use crate::service::device::Device as ServiceDevice;
-use crate::service::mqtt_link::{
-    connect_to_broker, BrokerConnect, ConnectTiming, LinkWatch, LINK_DOWN_LIMIT,
-};
+use crate::service::mqtt_link::{connect_to_broker, next_event, BrokerConnect, ConnectTiming};
 use crate::service::quirks::dream_view_over_ptreal;
 use crate::service::state::StateHandle;
 use crate::temperature::TemperatureScale;
@@ -1109,11 +1107,9 @@ async fn run_mqtt_loop(
     // events while a state mutation temporarily owns that mutex.
     let dispatch_scheduler = start_mqtt_dispatch_scheduler(state.clone());
 
-    // Ends the loop with an error when the broker stays away: libmosquitto's own
-    // reconnect can wait on a silent broker forever, and its loop thread ends on a
-    // protocol error. The Supervisor then restarts the add-on.
-    let mut link_watch = LinkWatch::new(LINK_DOWN_LIMIT);
-    while let Some(event) = link_watch.next_event(&subscriber).await? {
+    // Waits for the broker for as long as the library keeps reconnecting, because not
+    // every install starts the bridge again after an exit.
+    while let Some(event) = next_event(&subscriber).await? {
         match event {
             Event::Message(msg) => {
                 let router = router.clone();
@@ -1174,7 +1170,7 @@ pub async fn spawn_hass_integration(
 
     let client_id = format!("govee2mqtt/{}", uuid::Uuid::new_v4().simple());
     let will_topic = availability_topic();
-    let client = connect_to_broker(&BrokerConnect {
+    let (client, subscriber) = connect_to_broker(&BrokerConnect {
         host: &mqtt_host,
         port: mqtt_port,
         username: mqtt_username.as_deref(),
@@ -1185,8 +1181,6 @@ pub async fn spawn_hass_integration(
         timing: ConnectTiming::default(),
     })
     .await?;
-
-    let subscriber = client.subscriber().expect("to own the subscriber");
 
     state
         .set_hass_client(HassClient {
@@ -2516,6 +2510,126 @@ pub(super) mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// The bridge's own loop on a session with `broker`, once it has registered.
+    async fn registered_loop(
+        broker: &crate::service::mqtt_test_broker::FakeBroker,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        let will_topic = availability_topic();
+        let (client, subscriber) = connect_to_broker(&BrokerConnect {
+            host: "127.0.0.1",
+            port: broker.port(),
+            username: None,
+            password: None,
+            bind_address: None,
+            client_id: "govee2mqtt/test",
+            will_topic: &will_topic,
+            timing: ConnectTiming {
+                attempt_timeout: Duration::from_secs(90),
+                ..ConnectTiming::default()
+            },
+        })
+        .await
+        .expect("the broker accepts the login");
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .set_hass_disco_prefix("homeassistant".to_string())
+            .await;
+        state
+            .set_hass_client(HassClient {
+                client: client.clone(),
+                discovery: Arc::default(),
+            })
+            .await;
+        let bridge = tokio::spawn(run_mqtt_loop(state, subscriber, client));
+        // The last message of a registration without devices. A connection that ends
+        // before it ends the bridge as well.
+        while !broker.has_published("gv2mqtt/sensor/global-version/state") {
+            assert!(!bridge.is_finished(), "{:?}", bridge.await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        bridge
+    }
+
+    /// Longer than the loop's own pauses, on any machine.
+    const LOOP_HANG: Duration = Duration::from_secs(180);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_bridge_ends_when_the_mqtt_library_will_not_reconnect() {
+        use crate::service::mqtt_test_broker::{FakeBroker, Reply};
+        let broker = FakeBroker::start(Reply::Connack(0));
+        let bridge = tokio::time::timeout(LOOP_HANG, registered_loop(&broker))
+            .await
+            .expect("the bridge registers");
+        // Something that does not speak MQTT answers the reconnect.
+        broker.script([Reply::Raw(vec![0x00, 0x00])]);
+        broker.drop_connections();
+        let err = tokio::time::timeout(LOOP_HANG, bridge)
+            .await
+            .expect("the bridge notices")
+            .unwrap()
+            .expect_err("the link is dead");
+        assert!(format!("{err:#}").contains("will not reconnect"), "{err:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_bridge_waits_for_a_broker_that_is_away_and_subscribes_again() {
+        use crate::service::mqtt_test_broker::{FakeBroker, Reply};
+        let broker = FakeBroker::start(Reply::Connack(0));
+        let bridge = tokio::time::timeout(LOOP_HANG, registered_loop(&broker))
+            .await
+            .expect("the bridge registers");
+        let subscriptions = broker.subscriptions();
+        broker.script([Reply::Close, Reply::Close]);
+        broker.drop_connections();
+        tokio::time::timeout(LOOP_HANG, async {
+            while broker.subscriptions() < 2 * subscriptions {
+                assert!(!bridge.is_finished(), "the bridge gave up");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the bridge subscribes again");
+        bridge.abort();
+    }
+
+    // One thread: the loop that `spawn_hass_integration` leaves running would end the
+    // process once the broker is gone, and it does not run after the test has returned.
+    #[tokio::test]
+    async fn the_bridge_starts_with_its_login_and_last_will() {
+        use crate::service::mqtt_test_broker::{FakeBroker, Reply, Will};
+        let broker = FakeBroker::start(Reply::Connack(0));
+        let args = HassArguments {
+            mqtt_host: Some("127.0.0.1".to_string()),
+            mqtt_port: Some(broker.port()),
+            mqtt_username: Some("bridge".to_string()),
+            mqtt_password: Some("fixture-password".to_string()),
+            mqtt_bind_address: None,
+            hass_discovery_prefix: "homeassistant".to_string(),
+            temperature_scale: Some("C".to_string()),
+        };
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        tokio::time::timeout(LOOP_HANG, spawn_hass_integration(state, &args))
+            .await
+            .expect("the start does not hang")
+            .expect("the broker accepts the login");
+
+        let connect = broker.connects().pop().expect("a CONNECT packet");
+        assert!(connect.client_id.starts_with("govee2mqtt/"), "{connect:?}");
+        assert_eq!(connect.username.as_deref(), Some("bridge"));
+        assert_eq!(connect.password.as_deref(), Some("fixture-password"));
+        // The default timing is in use.
+        assert_eq!(connect.keep_alive, 120);
+        assert_eq!(
+            connect.will,
+            Some(Will {
+                topic: availability_topic(),
+                payload: "offline".to_string(),
+                qos: 0,
+                retain: false,
+            })
+        );
     }
 
     #[tokio::test]

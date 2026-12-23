@@ -2,7 +2,7 @@
 //!
 //! It speaks just enough of the protocol for libmosquitto: it reads CONNECT and
 //! answers with a CONNACK of the scripted return code, answers PINGREQ and
-//! SUBSCRIBE, and ignores everything else. Each accepted connection takes the next
+//! SUBSCRIBE, and records CONNECT and PUBLISH. Each accepted connection takes the next
 //! entry of the script; when the script is empty the default is used. A connection
 //! can also be scripted to stay silent, to close at once, or to answer with raw bytes.
 
@@ -28,6 +28,70 @@ pub enum Reply {
     ConnackAfter(Duration, u8),
     /// Read CONNECT, then send these bytes instead of a CONNACK.
     Raw(Vec<u8>),
+    /// Accept the login and close the connection right after it.
+    AcceptThenClose,
+}
+
+/// What the broker has seen so far.
+#[derive(Default)]
+struct Seen {
+    connects: Vec<Connect>,
+    /// The topics of the PUBLISH packets.
+    published: Vec<String>,
+    subscriptions: usize,
+    open: usize,
+}
+
+/// A CONNECT packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connect {
+    pub clean_session: bool,
+    pub keep_alive: u16,
+    pub client_id: String,
+    pub will: Option<Will>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Will {
+    pub topic: String,
+    pub payload: String,
+    pub qos: u8,
+    pub retain: bool,
+}
+
+impl Connect {
+    fn parse(body: &[u8]) -> Self {
+        fn text(body: &[u8], at: &mut usize) -> String {
+            let len = usize::from(u16::from_be_bytes([body[*at], body[*at + 1]]));
+            let start = *at + 2;
+            *at = start + len;
+            String::from_utf8_lossy(&body[start..*at]).into_owned()
+        }
+        let mut at = 0;
+        text(body, &mut at); // protocol name
+        let flags = body[at + 1];
+        let keep_alive = u16::from_be_bytes([body[at + 2], body[at + 3]]);
+        at += 4;
+        let client_id = text(body, &mut at);
+        let will = (flags & 0x04 != 0).then(|| Will {
+            topic: text(body, &mut at),
+            payload: text(body, &mut at),
+            qos: (flags >> 3) & 0b11,
+            retain: flags & 0x20 != 0,
+        });
+        let username = (flags & 0x80 != 0).then(|| text(body, &mut at));
+        let password = (flags & 0x40 != 0).then(|| text(body, &mut at));
+        Self {
+            clean_session: flags & 0x02 != 0,
+            keep_alive,
+            client_id,
+            will,
+            username,
+            password,
+        }
+    }
 }
 
 pub struct FakeBroker {
@@ -36,6 +100,7 @@ pub struct FakeBroker {
     conns: Arc<Mutex<Vec<TcpStream>>>,
     stop: Arc<AtomicBool>,
     accepted: Arc<AtomicUsize>,
+    seen: Arc<Mutex<Seen>>,
     acceptor: Option<JoinHandle<()>>,
 }
 
@@ -56,6 +121,7 @@ impl FakeBroker {
             conns: Arc::default(),
             stop: Arc::default(),
             accepted: Arc::default(),
+            seen: Arc::default(),
             acceptor: None,
         };
         let acceptor = {
@@ -63,6 +129,7 @@ impl FakeBroker {
             let conns = broker.conns.clone();
             let stop = broker.stop.clone();
             let accepted = broker.accepted.clone();
+            let seen = broker.seen.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -77,9 +144,12 @@ impl FakeBroker {
                                 conns.lock().unwrap().push(copy);
                             }
                             let stop = stop.clone();
+                            let seen = seen.clone();
+                            seen.lock().unwrap().open += 1;
                             std::thread::spawn(move || {
                                 let mut stream = stream;
-                                serve(&mut stream, reply, &stop);
+                                serve(&mut stream, reply, &stop, &seen);
+                                seen.lock().unwrap().open -= 1;
                                 // `conns` holds a copy of the socket, so dropping this
                                 // one would not close the connection.
                                 let _ = stream.shutdown(Shutdown::Both);
@@ -107,6 +177,27 @@ impl FakeBroker {
     /// How many connections have been accepted so far.
     pub fn accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// How many connections neither side has closed yet.
+    pub fn open(&self) -> usize {
+        self.seen.lock().unwrap().open
+    }
+
+    /// The CONNECT packets so far, in order.
+    pub fn connects(&self) -> Vec<Connect> {
+        self.seen.lock().unwrap().connects.clone()
+    }
+
+    /// How many topic filters have been subscribed to so far.
+    pub fn subscriptions(&self) -> usize {
+        self.seen.lock().unwrap().subscriptions
+    }
+
+    /// Whether anything was published to `topic`.
+    pub fn has_published(&self, topic: &str) -> bool {
+        let seen = self.seen.lock().unwrap();
+        seen.published.iter().any(|seen| seen == topic)
     }
 
     /// Close every connection that is open now, as a crashing broker does.
@@ -147,7 +238,9 @@ fn read_packet(stream: &mut TcpStream, stop: &AtomicBool) -> Option<(u8, Vec<u8>
                 Err(err)
                     if matches!(
                         err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
                     ) => {}
                 Err(_) => return None,
             }
@@ -173,7 +266,7 @@ fn read_packet(stream: &mut TcpStream, stop: &AtomicBool) -> Option<(u8, Vec<u8>
     Some((first[0], body))
 }
 
-fn serve(stream: &mut TcpStream, reply: Reply, stop: &AtomicBool) {
+fn serve(stream: &mut TcpStream, reply: Reply, stop: &AtomicBool, seen: &Mutex<Seen>) {
     stream
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -191,18 +284,21 @@ fn serve(stream: &mut TcpStream, reply: Reply, stop: &AtomicBool) {
             while read_packet(stream, stop).is_some() {}
             return;
         }
-        Reply::Connack(_) | Reply::ConnackAfter(..) => {
+        Reply::Connack(_) | Reply::ConnackAfter(..) | Reply::AcceptThenClose => {
             let (delay, code) = match reply {
                 Reply::ConnackAfter(delay, code) => (delay, code),
                 Reply::Connack(code) => (Duration::ZERO, code),
-                _ => unreachable!(),
+                _ => (Duration::ZERO, 0),
             };
             match read_packet(stream, stop) {
-                Some((0x10, _)) => {}
+                Some((0x10, body)) => seen.lock().unwrap().connects.push(Connect::parse(&body)),
                 _ => return,
             }
             std::thread::sleep(delay);
-            if stream.write_all(&[0x20, 0x02, 0x00, code]).is_err() || code != 0 {
+            if stream.write_all(&[0x20, 0x02, 0x00, code]).is_err()
+                || code != 0
+                || matches!(reply, Reply::AcceptThenClose)
+            {
                 return;
             }
         }
@@ -221,9 +317,17 @@ fn serve(stream: &mut TcpStream, reply: Reply, stop: &AtomicBool) {
                     at += 2 + len + 1;
                     granted += 1;
                 }
+                seen.lock().unwrap().subscriptions += usize::from(granted);
                 let mut suback = vec![0x90, 2 + granted, body[0], body[1]];
                 suback.extend(std::iter::repeat(0u8).take(granted as usize));
                 Some(suback)
+            }
+            // PUBLISH, which the bridge sends with QoS 0
+            3 => {
+                let end = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let topic = String::from_utf8_lossy(&body[2..end]).into_owned();
+                seen.lock().unwrap().published.push(topic);
+                None
             }
             // DISCONNECT
             14 => return,
