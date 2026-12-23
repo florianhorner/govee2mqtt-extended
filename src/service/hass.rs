@@ -1595,6 +1595,12 @@ pub(super) mod tests {
 
         // Home Assistant restarts and announces itself: the same configs.
         hass.register_with_hass(&state).await.unwrap();
+        eventually("every config is announced again", || {
+            configs_by_topic(&broker.published())
+                .values()
+                .all(|payloads| payloads.len() == 2)
+        })
+        .await;
         let second = configs_by_topic(&broker.published());
         assert_eq!(
             second.keys().collect::<Vec<_>>(),
@@ -1618,6 +1624,13 @@ pub(super) mod tests {
             .await
             .set_undoc_device_info(entry, Some("Fixture room"));
         crate::commands::serve::announce_account_recovery(&state).await;
+        eventually("the neighbour's configs are refreshed", || {
+            configs_by_topic(&broker.published())
+                .iter()
+                .filter(|(topic, _)| topic.contains(&neighbour_id))
+                .all(|(_, payloads)| payloads.len() == 3)
+        })
+        .await;
 
         let published = broker.published();
         let third = configs_by_topic(&published);

@@ -238,10 +238,13 @@ impl DiscoveryRegistry {
                 .iter()
                 .map(|(_, config, _)| config.topic(&prefix))
                 .collect();
-            // A topic listed again is no longer pending removal. Cleared
-            // before publishing, so a failed publish cannot keep the mark.
+            // A topic listed again is no longer pending removal. A control this
+            // version cannot read hides what the device really lists, so then no
+            // omission noted before may be confirmed by the first readable list
+            // after it. Cleared before publishing, so a failed publish cannot
+            // keep the mark.
             if let Some(pending) = self.missing_since.lock().await.get_mut(&device_id) {
-                pending.retain(|topic, _| !desired.contains(topic));
+                pending.retain(|topic, _| !reset_omissions && !desired.contains(topic));
             }
             if force {
                 // A forced registration re-announces everything. Until each
@@ -284,12 +287,6 @@ impl DiscoveryRegistry {
                 }
             }
             if !remove_missing {
-                if reset_omissions {
-                    // A control this version cannot read hides what the
-                    // device really lists. An omission noted before must not
-                    // be confirmed by the first readable list after it.
-                    self.missing_since.lock().await.remove(&device_id);
-                }
                 continue;
             }
             let unlisted = previous.keys().filter(|topic| !desired.contains(*topic));
@@ -787,48 +784,51 @@ mod test {
     /// confirmed by the first readable list afterwards: it takes two.
     #[tokio::test]
     async fn an_unreadable_control_resets_an_omission_noted_before_it() {
-        let registry = DiscoveryRegistry::default();
-        let recorder = Recorder::default();
         let state = state().await;
         let full = || entities(&[("fan", json!({"a": 1})), ("preset", json!({"b": 2}))]);
         let without_preset = || entities(&[("fan", json!({"a": 1}))]);
         let removed = |events: &[(String, Value, bool)]| {
             events.iter().any(|(_, payload, _)| payload.is_null())
         };
-        registry
-            .refresh(&at(full(), 1), &state, &recorder, false, None)
-            .await
-            .unwrap();
-        registry
-            .refresh(&at(without_preset(), 2), &state, &recorder, false, None)
-            .await
-            .unwrap();
-        assert!(registry.has_pending_removal("gv2mqtt-fixture").await);
+        for publish_fails in [false, true] {
+            let registry = DiscoveryRegistry::default();
+            let recorder = Recorder::default();
+            registry
+                .refresh(&at(full(), 1), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            registry
+                .refresh(&at(without_preset(), 2), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            assert!(registry.has_pending_removal("gv2mqtt-fixture").await);
 
-        let mut degraded = without_preset();
-        degraded.mark_inventory_degraded();
-        registry
-            .refresh(&at(degraded, 3), &state, &recorder, false, None)
-            .await
-            .unwrap();
-        assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
+            let mut degraded = entities(&[("fan", json!({"a": 2}))]);
+            degraded.mark_inventory_degraded();
+            recorder.fail_next.store(publish_fails, Ordering::SeqCst);
+            let refreshed = registry
+                .refresh(&at(degraded, 3), &state, &recorder, false, None)
+                .await;
+            assert_eq!(refreshed.is_err(), publish_fails);
+            assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
 
-        registry
-            .refresh(&at(without_preset(), 4), &state, &recorder, false, None)
-            .await
-            .unwrap();
-        assert!(
-            !removed(&recorder.events.lock().await),
-            "one readable list after the unreadable one removes nothing"
-        );
-        registry
-            .refresh(&at(without_preset(), 5), &state, &recorder, false, None)
-            .await
-            .unwrap();
-        assert!(
-            removed(&recorder.events.lock().await),
-            "two readable lists still remove what both leave out"
-        );
+            registry
+                .refresh(&at(without_preset(), 4), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            assert!(
+                !removed(&recorder.events.lock().await),
+                "one readable list after the unreadable one removes nothing"
+            );
+            registry
+                .refresh(&at(without_preset(), 5), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            assert!(
+                removed(&recorder.events.lock().await),
+                "two readable lists still remove what both leave out"
+            );
+        }
     }
 
     #[test]

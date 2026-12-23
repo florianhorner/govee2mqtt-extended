@@ -246,6 +246,11 @@ impl UnreadableControls {
         if !info.lacks_unreadable_controls() {
             return result;
         }
+        // An unreadable switch may be the one that turns the light on and off,
+        // unless that one is among the readable controls.
+        let light_switch_missing = d
+            .get_light_power_toggle_instance_name()
+            .is_none_or(|instance| info.capability_by_instance(instance).is_none());
         for kind in kinds {
             match kind {
                 // Each of these only ever becomes an entity of its own.
@@ -254,12 +259,13 @@ impl UnreadableControls {
                     | DeviceCapabilityKind::Event
                     | DeviceCapabilityKind::Online,
                 ) => {}
-                Some(
-                    DeviceCapabilityKind::Toggle
-                    | DeviceCapabilityKind::OnOff
-                    | DeviceCapabilityKind::TemperatureSetting
-                    | DeviceCapabilityKind::WorkMode,
-                ) => result.appliance = true,
+                Some(DeviceCapabilityKind::Toggle | DeviceCapabilityKind::OnOff) => {
+                    result.light |= light_switch_missing;
+                    result.appliance = true;
+                }
+                Some(DeviceCapabilityKind::TemperatureSetting | DeviceCapabilityKind::WorkMode) => {
+                    result.appliance = true
+                }
                 Some(
                     DeviceCapabilityKind::DynamicScene
                     | DeviceCapabilityKind::DynamicSetting
@@ -980,6 +986,46 @@ mod test {
                 .filter(|payload| payload.get("percentage_command_topic").is_some())
                 .count();
             assert_eq!(fans, usize::from(announced), "{instance}");
+        }
+    }
+
+    /// A light whose own switch cannot be read could not be switched, and an
+    /// appliance's night light would always show as off, so both are held.
+    /// Another unreadable switch does not hold them.
+    #[tokio::test]
+    async fn a_light_is_held_when_its_own_switch_cannot_be_read() {
+        let (neighbour, _) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let purifier: HttpDeviceInfo = serde_json::from_value(fixture["data"][0].clone()).unwrap();
+        // The purifier's fan is held along with its night light. Without a
+        // power switch there is no fan to hold.
+        for (info, instance, announced, held) in [
+            (&neighbour, "powerSwitch", false, 1),
+            (&neighbour, "gradientToggle", true, 0),
+            (&purifier, "nightlightToggle", false, 2),
+            (&purifier, "powerSwitch", true, 0),
+        ] {
+            let mut info = info.clone();
+            let cap = info
+                .capabilities
+                .iter_mut()
+                .find(|cap| cap.instance == instance)
+                .unwrap();
+            *cap = DeviceCapability::unreadable(Some(&cap.kind.clone()));
+            let (state, device) = state_with(&info).await;
+            let mut entities = EntityList::new();
+            enumerate_entities_for_device(&device, &state, &mut entities)
+                .await
+                .unwrap();
+            let lights = entities
+                .discovery_payloads()
+                .unwrap()
+                .iter()
+                .filter(|payload| payload.get("supported_color_modes").is_some())
+                .count();
+            assert_eq!(lights, usize::from(announced), "{} {instance}", info.sku);
+            assert_eq!(entities.held_len(), held, "{} {instance}", info.sku);
         }
     }
 

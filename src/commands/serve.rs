@@ -272,8 +272,10 @@ enum AccountPass {
     ListFailed,
     /// The list is in, but the IoT connection could not be started.
     IotFailed,
-    /// The list is in and the IoT connection is running.
+    /// The list is in, and the IoT connection was already running.
     Ready,
+    /// The list is in, and this pass started the IoT connection.
+    Started,
 }
 
 /// One pass over the Govee account: its device and room list, then the IoT
@@ -319,7 +321,7 @@ where
         return AccountPass::Ready;
     }
     match start_iot(acct).await {
-        Ok(()) => AccountPass::Ready,
+        Ok(()) => AccountPass::Started,
         Err(err) => {
             log::warn!("{IOT_FAILURE_MESSAGE}");
             log::debug!("Starting the IoT connection failed: {err:#}");
@@ -341,14 +343,15 @@ fn sign_in_is_refused(client: &GoveeUndocumentedApi, background: bool) -> bool {
 }
 
 /// Whether a pass changed what Home Assistant should be told. A pass that
-/// started the IoT connection counts even when the one before it was also
-/// `Ready`: the connection had ended in between, and a device that waits
-/// for it may have been left out of a registration meanwhile.
-fn recovery_is_due(last: AccountPass, pass: AccountPass, had_iot: bool) -> bool {
+/// started the IoT connection always counts: the one before it can have ended
+/// at any time since, and a device that waits for it may have been left out of
+/// a registration meanwhile.
+fn recovery_is_due(last: AccountPass, pass: AccountPass) -> bool {
     match pass {
         AccountPass::ListFailed => false,
         AccountPass::IotFailed => pass != last,
-        AccountPass::Ready => pass != last || !had_iot,
+        AccountPass::Ready => !matches!(last, AccountPass::Ready | AccountPass::Started),
+        AccountPass::Started => true,
     }
 }
 
@@ -502,12 +505,11 @@ impl ServeCommand {
                 let mut last = first;
                 loop {
                     sleep(Duration::from_secs(600)).await;
-                    let had_iot = state.get_iot_client().await.is_some();
                     let pass = account_pass(&state, &client, true, |acct| {
                         start_iot_client(&args, state.clone(), Some(acct))
                     })
                     .await;
-                    if recovery_is_due(last, pass, had_iot) {
+                    if recovery_is_due(last, pass) {
                         announce_account_recovery(&state).await;
                     }
                     last = pass;
@@ -763,7 +765,7 @@ mod test {
 
             replies.lock().unwrap().devices = (200, good.clone());
             let pass = account_pass(&state, &client, true, |_| async { Ok(()) }).await;
-            assert_eq!(pass, AccountPass::Ready);
+            assert_eq!(pass, AccountPass::Started);
             let device = state.device_by_id(&info.device).await.unwrap();
             assert_eq!(device.room_name(), Some("Bedroom"));
         }
@@ -865,7 +867,7 @@ mod test {
             working_start(starts.clone(), state.clone()),
         )
         .await;
-        assert_eq!(pass, AccountPass::Ready);
+        assert_eq!(pass, AccountPass::Started);
         assert_eq!(starts.load(Ordering::SeqCst), 2);
         let session = state.get_iot_client().await.unwrap().session();
         for _ in 0..2 {
@@ -1034,19 +1036,19 @@ mod test {
 
     #[test]
     fn home_assistant_is_told_when_a_pass_changes_what_it_can_show() {
-        use AccountPass::{IotFailed, ListFailed, Ready};
-        // The account or the IoT connection arrived.
-        assert!(recovery_is_due(ListFailed, IotFailed, false));
-        assert!(recovery_is_due(ListFailed, Ready, false));
-        assert!(recovery_is_due(IotFailed, Ready, false));
-        // The connection ended and this pass started it again.
-        assert!(recovery_is_due(Ready, Ready, false));
+        use AccountPass::{IotFailed, ListFailed, Ready, Started};
+        // The account arrived.
+        assert!(recovery_is_due(ListFailed, IotFailed));
+        assert!(recovery_is_due(ListFailed, Ready));
+        assert!(recovery_is_due(IotFailed, Ready));
         // Nothing new.
-        assert!(!recovery_is_due(Ready, Ready, true));
-        assert!(!recovery_is_due(IotFailed, IotFailed, false));
-        for last in [ListFailed, IotFailed, Ready] {
-            assert!(!recovery_is_due(last, ListFailed, false));
-            assert!(!recovery_is_due(last, ListFailed, true));
+        assert!(!recovery_is_due(Ready, Ready));
+        assert!(!recovery_is_due(Started, Ready));
+        assert!(!recovery_is_due(IotFailed, IotFailed));
+        for last in [ListFailed, IotFailed, Ready, Started] {
+            assert!(!recovery_is_due(last, ListFailed));
+            // The IoT connection arrived, or it ended and is back.
+            assert!(recovery_is_due(last, Started));
         }
     }
 

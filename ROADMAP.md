@@ -17,10 +17,10 @@ User-visible problems with a workaround where one exists.
 - If the scene lookup fails while the add-on starts or Home Assistant restarts, the scene
   select is not announced until scenes load again, and a light or appliance nightlight is
   announced without effects for that time. One-click scenes whose lookup fails then are
-  only announced again when the Govee account recovers from an outage or at the next
-  registration (Purge Caches, a restart or an MQTT reconnect), because nothing refreshes
-  them in between. The fix is to keep the last published configs and resend them on
-  registration.
+  only announced once a later lookup succeeds. That is tried when the Govee account or its
+  IoT connection recovers and at the next registration (Purge Caches, a restart or an MQTT
+  reconnect); nothing refreshes them in between. The fix is to keep the last published
+  configs and resend them on registration.
 - A control is removed from Home Assistant once two Govee device lists in a row leave
   it out, which still loses its customisations if Govee drops it for longer by mistake.
   Devices without an API-key device list, and one-click scenes, are still removed after
