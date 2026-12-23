@@ -148,7 +148,7 @@ struct LoginRejected {
 /// configuration and a restart can clear these, so the client that got the
 /// answer remembers it and does not send the sign-in again.
 struct RememberedRefusal {
-    /// Why, in the words of `account_failure_reason`: safe to log.
+    /// Why, in the words of `govee_failure_reason`: safe to log.
     reason: String,
     /// Whether the one log message that tells the user has been claimed.
     reported: bool,
@@ -423,7 +423,7 @@ struct AccountListRequest;
 
 /// Why the Govee account could not be used, in words that are safe to log:
 /// fixed text and an HTTP status, never a response body, address or token.
-pub fn account_failure_reason(err: &anyhow::Error) -> String {
+pub fn govee_failure_reason(err: &anyhow::Error) -> String {
     if crate::cache::is_cached_failure(err) {
         return "The sign-in failed moments ago and was not sent again.".to_string();
     }
@@ -444,12 +444,12 @@ pub fn account_failure_reason(err: &anyhow::Error) -> String {
         if let Some(failure) = cause.downcast_ref::<crate::platform_api::HttpStatusFailure>() {
             let status = failure.status().as_u16();
             if status < 500 && err.downcast_ref::<AccountListRequest>().is_some() {
-                return account_request_refused_reason(status);
+                return request_refused_reason(status);
             }
             return sign_in_status_reason("HTTP", status.into());
         }
         if let Some(failure) = cause.downcast_ref::<crate::platform_api::HttpRequestFailed>() {
-            return account_request_refused_reason(failure.status().as_u16());
+            return request_refused_reason(failure.status().as_u16());
         }
         if cause.downcast_ref::<reqwest::Error>().is_some() {
             return "Govee's account service could not be reached.".to_string();
@@ -458,7 +458,7 @@ pub fn account_failure_reason(err: &anyhow::Error) -> String {
     "Govee's account service gave an answer this version could not use.".to_string()
 }
 
-fn account_request_refused_reason(status: u16) -> String {
+fn request_refused_reason(status: u16) -> String {
     format!("Govee's account service refused the request (status {status}).")
 }
 
@@ -1135,7 +1135,7 @@ impl GoveeUndocumentedApi {
             if is_lasting_refusal(err) {
                 let mut refusal = self.refusal.lock().unwrap_or_else(|e| e.into_inner());
                 refusal.get_or_insert_with(|| RememberedRefusal {
-                    reason: account_failure_reason(err),
+                    reason: govee_failure_reason(err),
                     reported: false,
                 });
             }
@@ -2283,7 +2283,7 @@ pub(crate) mod test {
         // A fresh address each time: the 2FA request window is per account.
         GoveeUndocumentedApi::new(
             format!("{}@example.com", Uuid::new_v4().simple()),
-            "fixture-password",
+            Uuid::new_v4().to_string(),
         )
     }
 
@@ -2375,7 +2375,7 @@ pub(crate) mod test {
             format!("{err:#}").contains("login response"),
             "the full error still reads as before: {err:#}"
         );
-        let reason = account_failure_reason(&err);
+        let reason = govee_failure_reason(&err);
         assert!(
             reason.contains("rejected the account sign-in (status 400)"),
             "{reason}"
@@ -2391,7 +2391,7 @@ pub(crate) mod test {
 
         replies.lock().unwrap().login = (200, r#"{"status":429,"message":"fixture"}"#.to_string());
         let err = api.login_account().await.err().expect("Govee throttles");
-        let reason = account_failure_reason(&err);
+        let reason = govee_failure_reason(&err);
         assert!(
             reason.contains("limiting sign-ins for this account (status 429)"),
             "{reason}"
@@ -2436,7 +2436,7 @@ pub(crate) mod test {
                 format!("{err:#}").contains("not sent again until the bridge is restarted"),
                 "{err:#}"
             );
-            assert_eq!(account_failure_reason(&err), reason);
+            assert_eq!(govee_failure_reason(&err), reason);
             assert!(err.is::<SignInNotRetried>(), "{err:#}");
         }
         assert_eq!(
@@ -2456,7 +2456,7 @@ pub(crate) mod test {
         // A restart: a new client, and the short record of a failed request
         // has run out.
         crate::cache::invalidate_key("undoc-api", "account-info").ok();
-        let restarted = GoveeUndocumentedApi::new(api.email.clone(), "fixture-password")
+        let restarted = GoveeUndocumentedApi::new(api.email.clone(), api.password.clone())
             .with_api_base_for_test(base);
         restarted
             .login_account_cached()
@@ -2608,7 +2608,7 @@ pub(crate) mod test {
                 let err = api.get_device_list(&account.token).await.err().unwrap();
                 assert_eq!(sign_in_requests(&requested), attempt, "{status} {body}");
                 assert_eq!(
-                    account_failure_reason(&err),
+                    govee_failure_reason(&err),
                     "Govee's account service refused the request (status 401)."
                 );
                 assert!(!is_lasting_refusal(&err));
@@ -2628,7 +2628,7 @@ pub(crate) mod test {
         let api = fixture_account().with_api_base_for_test(base);
         for expected in ["limiting sign-ins", "failed moments ago"] {
             let err = api.login_account_cached().await.err().unwrap();
-            let reason = account_failure_reason(&err);
+            let reason = govee_failure_reason(&err);
             assert!(reason.contains(expected), "{reason}");
         }
         assert_eq!(sign_in_requests(&requested), 1);
@@ -2699,7 +2699,7 @@ pub(crate) mod test {
                 .expect("nobody is listening");
             assert!(!is_lasting_refusal(&err), "{err:#}");
             assert_eq!(
-                account_failure_reason(&err),
+                govee_failure_reason(&err),
                 "Govee's account service could not be reached."
             );
             assert_eq!(offline.sign_in_refusal(), None);
@@ -2740,7 +2740,7 @@ pub(crate) mod test {
     #[test]
     fn the_reason_for_a_failed_sign_in_is_safe_to_log() {
         let two_factor: anyhow::Error = build_2fa_no_request_error().into();
-        assert!(account_failure_reason(&two_factor).contains("No email was requested"));
+        assert!(govee_failure_reason(&two_factor).contains("No email was requested"));
 
         let url = reqwest::Url::parse("https://app2.govee.com/login?token=QUERY_SENTINEL").unwrap();
         for (status, expected) in [
@@ -2756,7 +2756,7 @@ pub(crate) mod test {
             );
             let err = classify_login_http_error(status.as_u16(), message)
                 .context("signing in to the Govee account");
-            let reason = account_failure_reason(&err);
+            let reason = govee_failure_reason(&err);
             assert!(reason.contains(expected), "{reason}");
             for secret in ["BODY_SENTINEL", "QUERY_SENTINEL", "example.com"] {
                 assert!(!reason.contains(secret), "{reason}");
@@ -2764,7 +2764,7 @@ pub(crate) mod test {
         }
 
         let other = anyhow::anyhow!("parsing BODY_SENTINEL for user@example.com");
-        let reason = account_failure_reason(&other);
+        let reason = govee_failure_reason(&other);
         assert!(!reason.contains("SENTINEL") && !reason.contains("example.com"));
     }
     use std::io::{Read, Write};
@@ -3155,7 +3155,8 @@ pub(crate) mod test {
 
     #[test]
     fn one_click_request_uses_the_account_token() {
-        let api = GoveeUndocumentedApi::new("a@b.com", "pw").with_api_base_for_test(SERVER);
+        let api = GoveeUndocumentedApi::new("a@b.com", Uuid::new_v4().to_string())
+            .with_api_base_for_test(SERVER);
         let request = api
             .build_one_click_request(&reqwest::Client::new(), "account-token")
             .expect("build request");
@@ -3500,7 +3501,8 @@ pub(crate) mod test {
 
     #[test]
     fn verification_request_has_expected_endpoint_client_id_and_body() {
-        let api = GoveeUndocumentedApi::new("a@b.com", "pw").with_api_base_for_test(SERVER);
+        let api = GoveeUndocumentedApi::new("a@b.com", Uuid::new_v4().to_string())
+            .with_api_base_for_test(SERVER);
         let request = api
             .build_2fa_request(&reqwest::Client::new())
             .build()

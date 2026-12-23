@@ -8,7 +8,7 @@ use crate::service::hass::spawn_hass_integration;
 use crate::service::http::run_http_server;
 use crate::service::iot::start_iot_client;
 use crate::service::state::StateHandle;
-use crate::undoc_api::{account_failure_reason, GoveeUndocumentedApi, LoginAccountResponse};
+use crate::undoc_api::{govee_failure_reason, GoveeUndocumentedApi, LoginAccountResponse};
 use crate::version_info::govee_version;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -308,7 +308,7 @@ where
             if !sign_in_is_refused(client, background) {
                 log::warn!(
                     "{}",
-                    account_failure_message(&account_failure_reason(&err), background)
+                    govee_failure_message(&govee_failure_reason(&err), background)
                 );
             }
             log::debug!("Govee account pass failed: {err:#}");
@@ -335,7 +335,7 @@ fn sign_in_is_refused(client: &GoveeUndocumentedApi, background: bool) -> bool {
         return false;
     }
     if let Some(reason) = client.take_refusal_notice() {
-        log::warn!("{}", account_refusal_message(&reason, background));
+        log::warn!("{}", sign_in_refusal_message(&reason, background));
     }
     true
 }
@@ -377,7 +377,7 @@ const IOT_FAILURE_MESSAGE: &str = "\
     Devices known only from the Govee account, and Tap-to-Run, wait for it. It is\n\
     tried again in 10 minutes. Debug logging (RUST_LOG=govee=debug) shows the cause.";
 
-fn account_failure_message(reason: &str, background: bool) -> String {
+fn govee_failure_message(reason: &str, background: bool) -> String {
     let retry = if background {
         "Still no Govee account data"
     } else {
@@ -394,7 +394,7 @@ fn account_failure_message(reason: &str, background: bool) -> String {
 }
 
 /// The message for a sign-in Govee refused for good. It is logged once.
-fn account_refusal_message(reason: &str, background: bool) -> String {
+fn sign_in_refusal_message(reason: &str, background: bool) -> String {
     let lead = if background {
         "The bridge has stopped retrying the Govee account sign-in"
     } else {
@@ -745,7 +745,7 @@ mod test {
             });
             let client = GoveeUndocumentedApi::new(
                 format!("{}@example.com", uuid::Uuid::new_v4().simple()),
-                "fixture-password",
+                uuid::Uuid::new_v4().to_string(),
             )
             .with_api_base_for_test(base);
 
@@ -797,7 +797,7 @@ mod test {
         });
         let client = GoveeUndocumentedApi::new(
             format!("{}@example.com", uuid::Uuid::new_v4().simple()),
-            "fixture-password",
+            uuid::Uuid::new_v4().to_string(),
         )
         .with_api_base_for_test(base)
         .with_code(None)
@@ -939,8 +939,10 @@ mod test {
                 }
             };
 
+            let password = uuid::Uuid::new_v4().to_string();
+
             // Startup, in the order `serve` uses.
-            let startup = GoveeUndocumentedApi::new(email.clone(), "fixture-password")
+            let startup = GoveeUndocumentedApi::new(email.clone(), password.clone())
                 .with_api_base_for_test(base.clone())
                 .with_code(code.map(str::to_string));
             let first = account_pass(&state, &startup, false, failing_start(starts.clone())).await;
@@ -1015,7 +1017,7 @@ mod test {
             assert_eq!(state.devices().await.len(), 1, "no device is dropped");
 
             // A restart builds a new client, and that one signs in.
-            let restarted = GoveeUndocumentedApi::new(email, "fixture-password")
+            let restarted = GoveeUndocumentedApi::new(email, password)
                 .with_api_base_for_test(base)
                 .without_verification_requests();
             let pass = account_pass(&state, &restarted, false, failing_start(starts.clone())).await;
@@ -1079,20 +1081,20 @@ mod test {
     #[test]
     fn the_account_warning_says_the_bridge_runs_and_no_email_was_requested() {
         for background in [false, true] {
-            let message = account_failure_message("fixture reason.", background);
+            let message = govee_failure_message("fixture reason.", background);
             assert!(message.contains("fixture reason."));
             assert!(message.contains("keep their names, IDs and"), "{message}");
             assert!(message.contains("never requests a 2FA email"), "{message}");
             assert!(message.contains("Keep your credentials and the cache"));
             assert!(!message.to_lowercase().contains("remove your"));
         }
-        assert!(account_failure_message("x", false).contains("The bridge is running"));
+        assert!(govee_failure_message("x", false).contains("The bridge is running"));
     }
 
     #[test]
     fn the_refusal_warning_says_what_to_do_and_that_nothing_is_retried() {
         for background in [false, true] {
-            let message = account_refusal_message("fixture reason.", background);
+            let message = sign_in_refusal_message("fixture reason.", background);
             assert!(message.contains("fixture reason."));
             assert!(message.contains("keep their names, IDs and"), "{message}");
             assert!(
@@ -1104,8 +1106,8 @@ mod test {
             assert!(!message.contains("retried every 10 minutes"), "{message}");
             assert!(!message.to_lowercase().contains("remove your"), "{message}");
         }
-        assert!(account_refusal_message("x", false).contains("The bridge is running"));
-        assert!(account_refusal_message("x", true).contains("has stopped retrying"));
+        assert!(sign_in_refusal_message("x", false).contains("The bridge is running"));
+        assert!(sign_in_refusal_message("x", true).contains("has stopped retrying"));
     }
 
     #[tokio::test]

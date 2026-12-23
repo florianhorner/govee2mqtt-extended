@@ -1043,13 +1043,13 @@ mod test {
         let (neighbour, _) = crate::platform_api::test::devices_with_an_unreadable_control(None);
 
         let (state, device) = state_with(&neighbour).await;
-        let mut without_account = EntityList::new();
-        enumerate_entities_for_device(&device, &state, &mut without_account)
+        let mut without_room = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut without_room)
             .await
             .unwrap();
-        assert!(without_account.len() > 3);
-        let without_account = without_account.discovery_payloads().unwrap();
-        for payload in &without_account {
+        assert!(without_room.len() > 3);
+        let without_room = without_room.discovery_payloads().unwrap();
+        for payload in &without_room {
             assert_eq!(payload["device"]["name"], "Fixture neighbour");
             assert!(
                 payload["device"].get("suggested_area").is_none(),
@@ -1065,22 +1065,19 @@ mod test {
                 Some("Fixture room"),
             );
         let device = state.device_by_id(&neighbour.device).await.unwrap();
-        let mut with_account = EntityList::new();
-        enumerate_entities_for_device(&device, &state, &mut with_account)
+        let mut with_room = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut with_room)
             .await
             .unwrap();
-        let mut with_account = with_account.discovery_payloads().unwrap();
-        for payload in &mut with_account {
+        let mut with_room = with_room.discovery_payloads().unwrap();
+        for payload in &mut with_room {
             assert_eq!(payload["device"]["suggested_area"], "Fixture room");
             payload["device"]
                 .as_object_mut()
                 .unwrap()
                 .remove("suggested_area");
         }
-        assert_eq!(
-            without_account, with_account,
-            "the room is the only difference"
-        );
+        assert_eq!(without_room, with_room, "the room is the only difference");
     }
 
     /// A device known only from the account can only be reached over the

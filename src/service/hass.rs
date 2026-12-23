@@ -1527,7 +1527,7 @@ pub(super) mod tests {
             .set_undoc_client(
                 crate::undoc_api::GoveeUndocumentedApi::new(
                     format!("{}@example.com", uuid::Uuid::new_v4().simple()),
-                    "fixture-password",
+                    uuid::Uuid::new_v4().to_string(),
                 )
                 .with_api_base_for_test(base)
                 .without_verification_requests(),

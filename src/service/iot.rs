@@ -857,7 +857,7 @@ pub(crate) mod test {
 
     /// An account-only device as the account list gives it: no LAN route,
     /// no Platform entry, and an IoT topic of its own.
-    async fn account_only_device(state: &StateHandle, id: &str, device_topic: &str) -> Device {
+    async fn cloud_only_device(state: &StateHandle, id: &str, device_topic: &str) -> Device {
         let list: crate::undoc_api::DevicesResponse =
             from_json(include_str!("../../test-data/undoc-device-list.json")).unwrap();
         let mut entry = list
@@ -889,7 +889,7 @@ pub(crate) mod test {
         const ACCOUNT_TOPIC: &str = "GA/fixture-account";
         let broker = LoopbackBroker::start();
         let state: StateHandle = std::sync::Arc::new(crate::service::state::State::new());
-        let device = account_only_device(&state, ID, DEVICE_TOPIC).await;
+        let device = cloud_only_device(&state, ID, DEVICE_TOPIC).await;
         assert!(device.iot_api_supported());
         assert!(device.lan_device.is_none() && device.http_device_info.is_none());
 
