@@ -1057,6 +1057,25 @@ impl State {
         Ok(catalog.categories)
     }
 
+    /// The scene catalog for a retained topic. That is not sent again when missing DIY
+    /// scenes are back, so a catalog without them must not replace a complete one there:
+    /// `None` while they are missing, and for a device without scenes.
+    pub async fn retainable_scene_catalog(
+        &self,
+        device: &Device,
+    ) -> Option<Vec<SceneCatalogCategory>> {
+        self.device_list_scenes_categorized(device).await.ok()?;
+        // Another request can store a different catalog at any time, so take the scenes
+        // and what is known about them from one copy of the device.
+        let device = self.device_by_id(&device.id).await?;
+        if device.scene_catalog_lacks_diy() {
+            return None;
+        }
+        let mut categories = device.scene_catalog_cache()?.categories.clone();
+        retain_executable_scenes(&mut categories);
+        (!categories.is_empty()).then_some(categories)
+    }
+
     /// Fetches the scene catalog from the Govee API (no caching), and whether it is
     /// complete: `false` while the DIY scenes are missing because their request failed.
     async fn fetch_scene_catalog(
@@ -2748,6 +2767,34 @@ mod tests {
         assert_eq!(late.unwrap(), vec!["Mine"]);
         let device = state.device_by_id(&device.id).await.unwrap();
         assert_eq!(device.cached_scene_names(), vec!["Mine"]);
+    }
+
+    #[tokio::test]
+    async fn a_retained_catalog_is_judged_by_the_scenes_it_holds() {
+        let fixture = SceneCatalogFixture::new(&[], vec![]).await;
+        let (state, device) = state_with_scene_fixture(&fixture).await;
+        let store = |catalog: SceneCatalogCache, retry_at| {
+            let (state, device) = (&state, &device);
+            async move {
+                let mut device = state.device_mut(&device.sku, &device.id).await;
+                device.set_scene_catalog(catalog);
+                device.diy_scenes_retry_at = retry_at;
+            }
+        };
+        let without_diy = test_scene_catalog_cache(None, "Bonfire");
+        store(without_diy, Some(Utc::now() + FIVE_MINUTES)).await;
+        assert!(state.retainable_scene_catalog(&device).await.is_none());
+
+        // Another request stores the complete list just after this one has read the
+        // list without DIY scenes.
+        let after_the_first_read = state.platform_client.lock().await;
+        let another_request = async {
+            let signature = scene_platform_signature(&device);
+            store(test_scene_catalog_cache(signature, "Mine"), None).await;
+            drop(after_the_first_read);
+        };
+        let (retained, ()) = tokio::join!(state.retainable_scene_catalog(&device), another_request);
+        assert_eq!(retained.unwrap()[0].scenes[0].name, "Mine");
     }
 
     #[tokio::test]
