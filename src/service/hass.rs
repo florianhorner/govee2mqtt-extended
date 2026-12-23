@@ -175,7 +175,7 @@ async fn ensure_entity_command_is_advertised(
     }
     // An incomplete list skipped a control that Home Assistant keeps, so a
     // missing topic is not proof that the device lacks it.
-    if !entities.is_complete() {
+    if !entities.lists_every_readable_command() {
         log::debug!("Controls of {device} are incomplete, passing {topic} on");
         return Ok(());
     }
@@ -449,6 +449,18 @@ impl DiscoveryPublisher for HassClient {
 }
 
 impl HassClient {
+    /// Refresh the bridge's own entities and the Tap-to-Run scenes outside a
+    /// registration, once the Govee account becomes usable after startup.
+    pub async fn refresh_account_entities(&self, state: &StateHandle) -> anyhow::Result<()> {
+        let mut globals = EntityList::new();
+        enumerate_global_entities(state, &mut globals).await?;
+        enumerate_scenes(state, &mut globals).await?;
+        let _permit = self.discovery.acquire("gv2mqtt").await;
+        self.discovery
+            .refresh(&globals, state, self, false, None)
+            .await
+    }
+
     async fn register_with_hass(&self, state: &StateHandle) -> anyhow::Result<()> {
         let mut globals = EntityList::new();
         enumerate_global_entities(state, &mut globals).await?;
@@ -1458,6 +1470,337 @@ pub(super) mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// Config topics the loopback broker saw, with every payload sent to
+    /// each, in order.
+    fn configs_by_topic(
+        published: &[crate::service::iot::test::Published],
+    ) -> std::collections::BTreeMap<String, Vec<serde_json::Value>> {
+        let mut configs = std::collections::BTreeMap::<String, Vec<_>>::new();
+        for message in published {
+            if message.topic.starts_with("homeassistant/") && message.topic.ends_with("/config") {
+                configs
+                    .entry(message.topic.clone())
+                    .or_default()
+                    .push(serde_json::from_slice(&message.payload).unwrap_or_default());
+            }
+        }
+        configs
+    }
+
+    /// Issue 62 on the wire, against a loopback broker and a loopback
+    /// account service that refuses the sign-in. The Platform devices are
+    /// announced at registration and again when Home Assistant announces
+    /// itself, under the same topics and ids, without a room; nothing is
+    /// removed; and when the account answers, the room is sent without
+    /// waiting for another Home Assistant start.
+    #[tokio::test]
+    async fn devices_are_announced_and_reannounced_while_the_account_sign_in_fails() {
+        use crate::service::iot::test::{eventually, LoopbackBroker};
+        use crate::undoc_api::test::{
+            account_cache_guard, account_service, AccountReplies, SIGN_IN_NEEDS_2FA,
+        };
+
+        let _guard = account_cache_guard().await;
+        let broker = LoopbackBroker::start();
+        let (neighbour, affected) =
+            crate::platform_api::test::devices_with_an_unreadable_control(None);
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .set_hass_disco_prefix("homeassistant".to_string())
+            .await;
+        for info in [&neighbour, &affected] {
+            let mut device = state.device_mut(&info.sku, &info.device).await;
+            device.set_http_device_info(info.clone());
+            // No scene lookup leaves the process.
+            device.set_scene_catalog(crate::service::state::SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+        let (base, _replies, requested) = account_service(AccountReplies {
+            login: (200, SIGN_IN_NEEDS_2FA.to_string()),
+            devices: (500, "{}".to_string()),
+        });
+        state
+            .set_undoc_client(
+                crate::undoc_api::GoveeUndocumentedApi::new(
+                    format!("{}@example.com", uuid::Uuid::new_v4().simple()),
+                    "fixture-password",
+                )
+                .with_api_base_for_test(base)
+                .without_verification_requests(),
+            )
+            .await;
+
+        let client = Client::with_auto_id().unwrap();
+        client
+            .connect(
+                "127.0.0.1",
+                broker.port.into(),
+                Duration::from_secs(60),
+                None,
+            )
+            .await
+            .unwrap();
+        let hass = HassClient {
+            client,
+            discovery: Arc::default(),
+        };
+        state.set_hass_client(hass.clone()).await;
+
+        // Registration at startup.
+        hass.register_with_hass(&state).await.unwrap();
+        eventually("the bridge is announced online", || {
+            broker.published().iter().any(|message| {
+                message.topic == availability_topic() && message.payload == b"online"
+            })
+        })
+        .await;
+        let first = configs_by_topic(&broker.published());
+        let neighbour_id = topic_safe_device_id(&neighbour.device);
+        let affected_id = topic_safe_device_id(&affected.device);
+        let of = |id: &str| -> Vec<&String> {
+            first.keys().filter(|topic| topic.contains(id)).collect()
+        };
+        assert!(of(&neighbour_id).len() > 3, "{:?}", first.keys());
+        assert!(of(&affected_id).len() > 3, "{:?}", first.keys());
+        for (topic, payloads) in &first {
+            assert_eq!(payloads.len(), 1, "{topic}");
+            let device = &payloads[0]["device"];
+            assert!(
+                device.get("suggested_area").is_none(),
+                "{topic}: no room is suggested without account data"
+            );
+            if topic.contains(&neighbour_id) {
+                assert_eq!(device["name"], "Fixture neighbour", "{topic}");
+                assert_eq!(
+                    device["identifiers"][0],
+                    format!("gv2mqtt-{neighbour_id}"),
+                    "{topic}"
+                );
+            }
+        }
+        assert!(
+            first
+                .keys()
+                .any(|topic| topic.contains(&affected_id) && topic.contains("powerSwitch")),
+            "the readable switch of the device with an unreadable control"
+        );
+        assert!(
+            !first.keys().any(|topic| topic.contains("fixtureToggle")),
+            "the unreadable control is not offered"
+        );
+
+        // Home Assistant restarts and announces itself: the same configs.
+        hass.register_with_hass(&state).await.unwrap();
+        let second = configs_by_topic(&broker.published());
+        assert_eq!(
+            second.keys().collect::<Vec<_>>(),
+            first.keys().collect::<Vec<_>>(),
+            "the same topics, none added and none missing"
+        );
+        for (topic, payloads) in &second {
+            assert_eq!(payloads.len(), 2, "{topic} is announced again");
+            assert_eq!(payloads[0], payloads[1], "{topic} is unchanged");
+        }
+
+        // The account answers and lists the neighbour in a room.
+        let mut list: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/undoc-device-list.json")).unwrap();
+        list["devices"][0]["device"] = neighbour.device.clone().into();
+        list["devices"][0]["sku"] = neighbour.sku.clone().into();
+        let entry: crate::undoc_api::DeviceEntry =
+            serde_json::from_value(list["devices"][0].clone()).unwrap();
+        state
+            .device_mut(&neighbour.sku, &neighbour.device)
+            .await
+            .set_undoc_device_info(entry, Some("Fixture room"));
+        crate::commands::serve::announce_account_recovery(&state).await;
+
+        let published = broker.published();
+        let third = configs_by_topic(&published);
+        assert_eq!(
+            third.keys().collect::<Vec<_>>(),
+            first.keys().collect::<Vec<_>>(),
+            "recovery adds and removes no topic"
+        );
+        for (topic, payloads) in &third {
+            if topic.contains(&neighbour_id) {
+                assert_eq!(payloads.len(), 3, "{topic} is refreshed without a restart");
+                let mut refreshed = payloads[2].clone();
+                assert_eq!(refreshed["device"]["suggested_area"], "Fixture room");
+                refreshed["device"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("suggested_area");
+                assert_eq!(refreshed, payloads[0], "{topic}: only the room is new");
+            } else {
+                assert_eq!(payloads.len(), 2, "{topic} is left alone");
+            }
+        }
+        assert!(
+            published
+                .iter()
+                .all(|message| !(message.retained && message.payload.is_empty())),
+            "no config is removed at any point"
+        );
+        assert!(
+            requested
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|path| !path.ends_with("/verification")),
+            "serving asks for no 2FA email"
+        );
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+    }
+
+    async fn state_with_an_unreadable_control(
+        control_type: Option<&str>,
+    ) -> (StateHandle, ServiceDevice) {
+        let (_, info) = crate::platform_api::test::devices_with_an_unreadable_control(control_type);
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        state
+            .device_mut(&info.sku, &info.device)
+            .await
+            .set_http_device_info(info.clone());
+        let device = state.device_by_id(&info.device).await.unwrap();
+        (state, device)
+    }
+
+    /// A control that could not be read gives no authority to pass its
+    /// command on, and takes none away from the controls that were read.
+    #[tokio::test]
+    async fn command_gate_checks_a_device_with_an_unreadable_control_against_what_was_read() {
+        for control_type in [None, Some("devices.capabilities.mode")] {
+            let (state, device) = state_with_an_unreadable_control(control_type).await;
+            let id = topic_safe_id(&device);
+            for topic in [
+                format!("gv2mqtt/switch/{id}/command/powerSwitch"),
+                format!("gv2mqtt/switch/{id}/command/gradientToggle"),
+                format!("gv2mqtt/light/{id}/command"),
+            ] {
+                ensure_entity_command_is_advertised(&state, &topic)
+                    .await
+                    .unwrap_or_else(|error| panic!("{control_type:?} {topic}: {error:#}"));
+            }
+            let topic = format!("gv2mqtt/switch/{id}/command/fixtureToggle");
+            let called = std::sync::atomic::AtomicBool::new(false);
+            let result = dispatch_entity_command(&state, &topic, || async {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+            assert!(result.is_err(), "{control_type:?} {topic}");
+            assert!(
+                !called.load(std::sync::atomic::Ordering::SeqCst),
+                "{control_type:?}: the unreadable control's command is not dispatched"
+            );
+        }
+    }
+
+    /// The command for a readable control of a device with an unreadable
+    /// one goes all the way to Govee's control endpoint.
+    #[tokio::test]
+    async fn a_readable_control_beside_an_unreadable_one_still_reaches_the_device() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, captured) = capture_server();
+        let (state, device) = state_with_an_unreadable_control(None).await;
+        state
+            .set_platform_client(crate::platform_api::GoveeApiClient::new_for_test(
+                "test-key", base_url,
+            ))
+            .await;
+        let id = topic_safe_id(&device);
+        let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        let topic = format!("gv2mqtt/switch/{id}/command/gradientToggle");
+        dispatch_entity_command(&state, &topic, || {
+            mqtt_switch_command(
+                Payload("ON".to_string()),
+                Params(IdAndInst {
+                    id: id.clone(),
+                    instance: "gradientToggle".to_string(),
+                }),
+                State(state.clone()),
+            )
+        })
+        .await
+        .expect("the readable toggle is served");
+
+        let refused = format!("gv2mqtt/switch/{id}/command/fixtureToggle");
+        let result = dispatch_entity_command(&state, &refused, || {
+            mqtt_switch_command(
+                Payload("ON".to_string()),
+                Params(IdAndInst {
+                    id: id.clone(),
+                    instance: "fixtureToggle".to_string(),
+                }),
+                State(state.clone()),
+            )
+        })
+        .await;
+        assert!(result.is_err(), "the unreadable control is not guessed at");
+
+        let sent = captured.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.len(), before + 1, "exactly one Platform request");
+        assert_eq!(sent[before]["payload"]["device"], device.id);
+        assert_eq!(sent[before]["payload"]["sku"], device.sku);
+        assert_eq!(
+            sent[before]["payload"]["capability"]["instance"],
+            "gradientToggle"
+        );
+        assert_eq!(sent[before]["payload"]["capability"]["value"], 1);
+    }
+
+    /// A light that is held back, because a control that shapes it could
+    /// not be read, still takes the commands its readable controls serve:
+    /// the command goes all the way to Govee's control endpoint.
+    #[tokio::test]
+    async fn a_held_light_still_reaches_the_device() {
+        use crate::platform_api::test::{capture_server, live_path_guard};
+
+        let _serialized = live_path_guard();
+        let (base_url, captured) = capture_server();
+        let (state, device) =
+            state_with_an_unreadable_control(Some("devices.capabilities.mode")).await;
+        let mut entities = EntityList::new();
+        enumerate_command_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert!(entities.held_len() > 0, "the light is held");
+        state
+            .set_platform_client(crate::platform_api::GoveeApiClient::new_for_test(
+                "test-key", base_url,
+            ))
+            .await;
+        let id = topic_safe_id(&device);
+        let before = captured.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        let topic = format!("gv2mqtt/light/{id}/command");
+        dispatch_entity_command(&state, &topic, || {
+            mqtt_light_command(
+                Payload(serde_json::json!({"state": "OFF"}).to_string()),
+                Params(IdParameter { id: id.clone() }),
+                State(state.clone()),
+            )
+        })
+        .await
+        .expect("the held light takes the command");
+
+        let sent = captured.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.len(), before + 1, "exactly one Platform request");
+        assert_eq!(sent[before]["payload"]["device"], device.id);
+        assert_eq!(sent[before]["payload"]["sku"], device.sku);
+        assert_eq!(
+            sent[before]["payload"]["capability"]["instance"],
+            "powerSwitch"
+        );
+        assert_eq!(sent[before]["payload"]["capability"]["value"], 0);
     }
 
     #[tokio::test]
@@ -2777,7 +3120,7 @@ pub(super) mod tests {
             .set_hass_client(client_connected_to(ha_port).await)
             .await;
         state
-            .set_iot_client(crate::service::iot::IotClient::from_client(
+            .install_iot_client(crate::service::iot::IotClient::from_client(
                 connected_client(iot_port).await,
             ))
             .await;
@@ -2846,7 +3189,7 @@ pub(super) mod tests {
             let (port, captured) = spawn_capturing_broker();
             let state = tv_backlight_state(true).await;
             state
-                .set_iot_client(crate::service::iot::IotClient::from_client(
+                .install_iot_client(crate::service::iot::IotClient::from_client(
                     connected_client(port).await,
                 ))
                 .await;
@@ -2894,7 +3237,7 @@ pub(super) mod tests {
         let (port, captured) = spawn_capturing_broker();
         let state = tv_backlight_state(false).await;
         state
-            .set_iot_client(crate::service::iot::IotClient::from_client(
+            .install_iot_client(crate::service::iot::IotClient::from_client(
                 connected_client(port).await,
             ))
             .await;
@@ -2949,7 +3292,7 @@ pub(super) mod tests {
                 .await;
             if with_session {
                 state
-                    .set_iot_client(crate::service::iot::IotClient::from_client(
+                    .install_iot_client(crate::service::iot::IotClient::from_client(
                         connected_client(iot_port).await,
                     ))
                     .await;
@@ -3396,7 +3739,7 @@ pub(super) mod tests {
             .to_string();
         let state = tv_backlight_on_platform(&base_url, Some(false)).await;
         state
-            .set_iot_client(crate::service::iot::IotClient::from_client(client))
+            .install_iot_client(crate::service::iot::IotClient::from_client(client))
             .await;
         {
             let mut device = state.device_mut("H605C", TV_BACKLIGHT_ID).await;
@@ -4354,10 +4697,6 @@ pub(super) mod tests {
         .expect("the shortcut chooses its devices")
     }
 
-    /// The shortcut list is cached once per process, so tests that seed it
-    /// hold this until their handler has returned.
-    static SHORTCUT_LIST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     const SHORTCUT_STRIPS: [&str; 3] = [
         "AA:BB:CC:DD:EE:FF:01:01",
         TV_BACKLIGHT_ID,
@@ -4377,7 +4716,7 @@ pub(super) mod tests {
 
         let [a, b, c] = SHORTCUT_STRIPS;
         let turn_on = serde_json::json!({"msg": {"cmd": "turn", "data": {"val": 1}}});
-        let _list = SHORTCUT_LIST.lock().await;
+        let _guard = crate::undoc_api::test::account_cache_guard().await;
         let mut list: crate::undoc_api::OneClickResponse =
             crate::platform_api::from_json(include_str!("../../test-data/undoc-one-click.json"))
                 .unwrap();
@@ -4446,9 +4785,11 @@ pub(super) mod tests {
         } else {
             Client::with_auto_id().unwrap()
         };
-        state
-            .set_iot_client(crate::service::iot::IotClient::from_client(client))
-            .await;
+        assert!(
+            state
+                .install_iot_client(crate::service::iot::IotClient::from_client(client))
+                .await
+        );
         state
             .set_undoc_client(crate::undoc_api::GoveeUndocumentedApi::new(
                 "",
@@ -4575,11 +4916,13 @@ pub(super) mod tests {
     async fn interrupted_shortcut_only_supersedes_attempted_topics() {
         use crate::service::device::VideoPowerOff;
         let state = StateHandle::new(crate::service::state::State::new());
-        state
-            .set_iot_client(crate::service::iot::IotClient::from_client(
-                Client::with_auto_id().unwrap(),
-            ))
-            .await;
+        assert!(
+            state
+                .install_iot_client(crate::service::iot::IotClient::from_client(
+                    Client::with_auto_id().unwrap(),
+                ))
+                .await
+        );
         let ids = [
             "AA:BB:CC:DD:EE:FF:01:01",
             "AA:BB:CC:DD:EE:FF:01:02",
@@ -4623,11 +4966,13 @@ pub(super) mod tests {
         use crate::service::device::VideoPowerOff;
         let (port, published) = spawn_capturing_broker();
         let state = StateHandle::new(crate::service::state::State::new());
-        state
-            .set_iot_client(crate::service::iot::IotClient::from_client(
-                connected_client(port).await,
-            ))
-            .await;
+        assert!(
+            state
+                .install_iot_client(crate::service::iot::IotClient::from_client(
+                    connected_client(port).await,
+                ))
+                .await
+        );
         let retry = VideoPowerOff::Retry(std::time::Instant::now());
         let first = "AA:BB:CC:DD:EE:FF:01:01";
         let second = "AA:BB:CC:DD:EE:FF:01:02";
@@ -4683,11 +5028,13 @@ pub(super) mod tests {
     async fn shortcut_uses_the_current_topic_of_each_permitted_device() {
         use crate::service::device::VideoPowerOff;
         let state = StateHandle::new(crate::service::state::State::new());
-        state
-            .set_iot_client(crate::service::iot::IotClient::from_client(
-                Client::with_auto_id().unwrap(),
-            ))
-            .await;
+        assert!(
+            state
+                .install_iot_client(crate::service::iot::IotClient::from_client(
+                    Client::with_auto_id().unwrap(),
+                ))
+                .await
+        );
         let entry = |topic: &str| {
             let mut entry = tv_backlight_undoc_entry();
             entry.device_ext.device_settings.topic =
@@ -4825,11 +5172,13 @@ pub(super) mod tests {
             .await
             .set_undoc_device_info(entry, None);
         let (port, published) = spawn_capturing_broker();
-        state
-            .set_iot_client(crate::service::iot::IotClient::from_client(
-                connected_client(port).await,
-            ))
-            .await;
+        assert!(
+            state
+                .install_iot_client(crate::service::iot::IotClient::from_client(
+                    connected_client(port).await,
+                ))
+                .await
+        );
         let turn_on = serde_json::json!({"msg": {"cmd": "turn", "data": {"val": 1}}});
         let shortcut = |topic: &str| {
             serde_json::from_value(serde_json::json!({

@@ -53,10 +53,11 @@ MQTT, publishes Home Assistant discovery for its own service device, and serves 
 UI; the device list stays empty, which is expected.
 
 With a live Govee account, build with `--release`. The debug profile turns on
-`serde(deny_unknown_fields)` for the undocumented API's device-list types
-(`src/undoc_api.rs`), so a debug `cargo run` fails at startup as soon as Govee adds a
-field, while release builds, which are what users run, accept it. A device-list parse
-error from a debug build is not evidence that the release is broken.
+`serde(deny_unknown_fields)` for many of Govee's reply types, so a debug `cargo run`
+rejects a reply as soon as Govee adds a field, while release builds, which are what users
+run, accept it. The account device list (`src/undoc_api.rs`) ignores added fields in both.
+In the Platform API device list, a debug build can report a control with an added field as
+unreadable. Neither that nor a parse error is evidence that the release is broken.
 
 - **MQTT layout.** Discovery goes under the `homeassistant/` prefix (`--hass-discovery-prefix`).
   The bridge's own topics use `gv2mqtt/` — availability at `gv2mqtt/availability`, commands

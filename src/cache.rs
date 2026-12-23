@@ -73,6 +73,11 @@ enum CacheResult<T> {
 const CACHED_ERROR_MESSAGE: &str =
     "request failure is temporarily cached; retry after the negative-cache window";
 
+/// Whether this error only repeats that an earlier request failed.
+pub(crate) fn is_cached_failure(err: &anyhow::Error) -> bool {
+    err.root_cause().to_string() == CACHED_ERROR_MESSAGE
+}
+
 impl<T> CacheResult<T> {
     fn into_result(self) -> anyhow::Result<T> {
         match self {

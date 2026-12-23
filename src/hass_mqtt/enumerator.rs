@@ -223,6 +223,83 @@ pub(crate) async fn enumerate_command_entities_for_device(
     enumerate_device_entities(d, state, entities, false).await
 }
 
+/// Which of a device's combined entities a control this version could not
+/// read may shape. Such an entity is built from several controls, so its
+/// config without the unreadable one would be a guess. None is affected when
+/// an earlier description of the device stands in for what could not be read.
+#[derive(Default)]
+struct UnreadableControls {
+    any: bool,
+    light: bool,
+    appliance: bool,
+    scene_select: bool,
+}
+
+impl UnreadableControls {
+    fn of(d: &ServiceDevice) -> Self {
+        let mut result = Self::default();
+        let Some(info) = &d.http_device_info else {
+            return result;
+        };
+        let kinds = info.unreadable_capabilities();
+        result.any = !kinds.is_empty();
+        if !info.lacks_unreadable_controls() {
+            return result;
+        }
+        for kind in kinds {
+            match kind {
+                // Each of these only ever becomes an entity of its own.
+                Some(
+                    DeviceCapabilityKind::Property
+                    | DeviceCapabilityKind::Event
+                    | DeviceCapabilityKind::Online,
+                ) => {}
+                Some(
+                    DeviceCapabilityKind::Toggle
+                    | DeviceCapabilityKind::OnOff
+                    | DeviceCapabilityKind::TemperatureSetting
+                    | DeviceCapabilityKind::WorkMode,
+                ) => result.appliance = true,
+                Some(
+                    DeviceCapabilityKind::DynamicScene
+                    | DeviceCapabilityKind::DynamicSetting
+                    | DeviceCapabilityKind::Mode,
+                ) => {
+                    result.light = true;
+                    result.appliance = true;
+                    result.scene_select = true;
+                }
+                // A fan or humidifier with a nightlight is not built from
+                // the nightlight's colours.
+                Some(
+                    DeviceCapabilityKind::ColorSetting
+                    | DeviceCapabilityKind::SegmentColorSetting
+                    | DeviceCapabilityKind::MusicSetting,
+                ) => result.light = true,
+                Some(DeviceCapabilityKind::Range) => {
+                    result.light = true;
+                    result.appliance = true;
+                }
+                Some(DeviceCapabilityKind::Other(_)) | None => {
+                    result.light = true;
+                    result.appliance = true;
+                    result.scene_select = true;
+                }
+            }
+        }
+        result
+    }
+}
+
+/// A device known only from the Govee account, with no LAN or Platform API
+/// route, can only be controlled over the account's IoT connection.
+async fn needs_absent_iot_session(d: &ServiceDevice, state: &StateHandle) -> bool {
+    d.undoc_device_info.is_some()
+        && d.lan_device.is_none()
+        && d.http_device_info.is_none()
+        && state.get_iot_client().await.is_none()
+}
+
 async fn enumerate_device_entities(
     d: &ServiceDevice,
     state: &StateHandle,
@@ -236,6 +313,30 @@ async fn enumerate_device_entities(
         return Ok(());
     }
 
+    if needs_absent_iot_session(d, state).await {
+        // Announcing controls that cannot reach the device would be a
+        // promise the bridge cannot keep. Whatever is published stays, and
+        // the device is announced once the IoT connection is up.
+        entities.mark_incomplete();
+        return Ok(());
+    }
+
+    let unreadable = UnreadableControls::of(d);
+    if unreadable.any {
+        entities.mark_inventory_degraded();
+    }
+    let has_light = |d: &ServiceDevice| {
+        d.supports_rgb() || d.get_color_temperature_range().is_some() || d.supports_brightness()
+    };
+    // What the bridge knows of this device without Govee's device list. An
+    // entity this alone gives is announced even when a control that shapes it
+    // cannot be read; any other is held.
+    let (light_without_list, type_without_list) = {
+        let mut unlisted = d.clone();
+        unlisted.http_device_info = None;
+        (has_light(&unlisted), unlisted.device_type())
+    };
+
     entities.add(DeviceStatusDiagnostic::new(d, state));
     entities.add(ButtonConfig::request_platform_data_for_device(d)?);
 
@@ -246,7 +347,7 @@ async fn enumerate_device_entities(
         entities.add(SceneInfoSensor::new(d, state));
     }
 
-    if d.supports_rgb() || d.get_color_temperature_range().is_some() || d.supports_brightness() {
+    if has_light(d) {
         let light = if fetch_scenes {
             DeviceLight::for_device(d, state, None).await
         } else {
@@ -256,8 +357,12 @@ async fn enumerate_device_entities(
         // A light or appliance nightlight whose scene list is unavailable
         // keeps its published config, effects included, but still reports
         // its state. A forced registration announces it without effects.
-        if light.effects_unavailable {
+        if unreadable.light && !light_without_list {
+            entities.add_held(light);
+        } else if light.effects_unavailable {
             entities.add_state_only(light);
+        } else if unreadable.light {
+            entities.add_reduced(light);
         } else {
             entities.add(light);
         }
@@ -280,7 +385,9 @@ async fn enumerate_device_entities(
                 .is_some_and(|info| info.capability_by_instance("workMode").is_some());
             let degraded = has_work_mode
                 && ParsedWorkMode::with_device(d).map_or(true, |modes| modes.lost_nested_values());
-            if degraded {
+            if unreadable.appliance {
+                entities.add_held(fan);
+            } else if degraded {
                 entities.add_state_only(fan);
             } else {
                 entities.add(fan);
@@ -292,7 +399,14 @@ async fn enumerate_device_entities(
         d.device_type(),
         DeviceType::Humidifier | DeviceType::Dehumidifier
     ) {
-        entities.add(Humidifier::new(d, state).await?);
+        let humidifier = Humidifier::new(d, state).await?;
+        if unreadable.appliance && type_without_list == d.device_type() {
+            entities.add_reduced(humidifier);
+        } else if unreadable.appliance {
+            entities.add_held(humidifier);
+        } else {
+            entities.add(humidifier);
+        }
     }
 
     // Rice cookers (H7180) never appear in the Platform API, so their
@@ -318,6 +432,12 @@ async fn enumerate_device_entities(
             SceneModeSelect::with_scene_fetch(d, state, false).await
         };
         match scenes {
+            Ok(Some(scenes))
+                if unreadable.scene_select && type_without_list != DeviceType::Light =>
+            {
+                entities.add_reduced(scenes)
+            }
+            Ok(Some(scenes)) if unreadable.scene_select => entities.add_held(scenes),
             Ok(Some(scenes)) => entities.add(scenes),
             Ok(None) => {}
             // A failed scene lookup must not cost the device its other
@@ -331,6 +451,11 @@ async fn enumerate_device_entities(
 
     if let Some(info) = &d.http_device_info {
         for cap in &info.capabilities {
+            if cap.is_unreadable() {
+                // Reported when the device list was read. The control is
+                // neither offered nor taken as gone.
+                continue;
+            }
             match &cap.kind {
                 DeviceCapabilityKind::Toggle | DeviceCapabilityKind::OnOff => {
                     entities.add(CapabilitySwitch::new(d, state, cap).await?);
@@ -401,11 +526,16 @@ async fn enumerate_device_entities(
 
         if let Some(segments) = info.supports_segmented_rgb() {
             for n in segments {
-                entities.add(if fetch_scenes {
+                let segment = if fetch_scenes {
                     DeviceLight::for_device(d, state, Some(n)).await?
                 } else {
                     DeviceLight::for_device_with_scene_fetch(d, state, Some(n), false).await?
-                });
+                };
+                if unreadable.light {
+                    entities.add_held(segment);
+                } else {
+                    entities.add(segment);
+                }
             }
         }
     }
@@ -700,6 +830,302 @@ mod test {
             .unwrap();
         assert_eq!(entities.len(), 0);
         assert!(!entities.is_complete());
+    }
+
+    async fn state_with(info: &HttpDeviceInfo) -> (StateHandle, ServiceDevice) {
+        let state: StateHandle = Arc::new(State::new());
+        let device = {
+            let mut device = state.device_mut(&info.sku, &info.device).await;
+            device.set_http_device_info(info.clone());
+            // No scene lookup leaves the process.
+            device.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+            device.clone()
+        };
+        (state, device)
+    }
+
+    fn unique_ids(entities: &EntityList) -> Vec<String> {
+        let mut ids: Vec<String> = entities
+            .discovery_payloads()
+            .unwrap()
+            .iter()
+            .map(|payload| payload["unique_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_control_costs_only_itself() {
+        let (neighbour, affected) =
+            crate::platform_api::test::devices_with_an_unreadable_control(None);
+
+        let (state, device) = state_with(&neighbour).await;
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert!(
+            entities.is_complete(),
+            "the neighbouring device is untouched"
+        );
+        assert_eq!(entities.held_len(), 0);
+
+        let (state, device) = state_with(&affected).await;
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("an unreadable control must not fail the device");
+        assert!(
+            !entities.is_complete(),
+            "nothing published for the device may be removed"
+        );
+        assert!(entities.lists_every_readable_command());
+        // A toggle only ever becomes its own switch, so the light, the
+        // readable switches and the scene buttons are all announced.
+        assert_eq!(entities.held_len(), 0);
+        let ids = unique_ids(&entities);
+        for expected in ["powerSwitch", "gradientToggle"] {
+            assert!(
+                ids.iter().any(|id| id.contains(expected)),
+                "{expected} in {ids:?}"
+            );
+        }
+        assert!(
+            !ids.iter().any(|id| id.contains("fixtureToggle")),
+            "the unreadable control is not offered: {ids:?}"
+        );
+        assert!(
+            entities
+                .discovery_payloads()
+                .unwrap()
+                .iter()
+                .any(|payload| payload.get("supported_color_modes").is_some()),
+            "the light is announced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_light_is_not_republished_without_a_control_that_shapes_it() {
+        for control_type in [
+            "devices.capabilities.mode",
+            "devices.capabilities.dynamic_scene",
+            "devices.capabilities.music_setting",
+            "devices.capabilities.fixture_unknown",
+        ] {
+            let (_, affected) =
+                crate::platform_api::test::devices_with_an_unreadable_control(Some(control_type));
+            let (state, device) = state_with(&affected).await;
+            let mut entities = EntityList::new();
+            enumerate_entities_for_device(&device, &state, &mut entities)
+                .await
+                .unwrap();
+            assert!(!entities.is_complete(), "{control_type}");
+            assert_eq!(entities.held_len(), 1, "{control_type}: the light is held");
+            let payloads = entities.discovery_payloads().unwrap();
+            assert!(
+                !payloads
+                    .iter()
+                    .any(|payload| payload.get("supported_color_modes").is_some()),
+                "{control_type}: no light config built without the control goes out"
+            );
+            // Its other controls are announced as usual.
+            let ids = unique_ids(&entities);
+            for expected in ["powerSwitch", "gradientToggle"] {
+                assert!(
+                    ids.iter().any(|id| id.contains(expected)),
+                    "{control_type}: {expected} in {ids:?}"
+                );
+            }
+            // The light still takes the commands its readable controls serve.
+            assert!(
+                entities
+                    .command_topics()
+                    .unwrap()
+                    .iter()
+                    .any(|topic| topic.starts_with("gv2mqtt/light/")),
+                "{control_type}"
+            );
+        }
+    }
+
+    /// The purifier's nightlight colour cannot be read. Its fan is built from
+    /// the power and work-mode controls alone, so it is announced; an
+    /// unreadable work mode holds it.
+    #[tokio::test]
+    async fn an_unreadable_nightlight_colour_does_not_hold_the_fan() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        for (instance, announced) in [("colorRgb", true), ("workMode", false)] {
+            let mut info: HttpDeviceInfo =
+                serde_json::from_value(fixture["data"][0].clone()).unwrap();
+            let cap = info
+                .capabilities
+                .iter_mut()
+                .find(|cap| cap.instance == instance)
+                .unwrap();
+            *cap = DeviceCapability::unreadable(Some(&cap.kind.clone()));
+            let (state, device) = state_with(&info).await;
+            let mut entities = EntityList::new();
+            enumerate_entities_for_device(&device, &state, &mut entities)
+                .await
+                .unwrap();
+            let fans = entities
+                .discovery_payloads()
+                .unwrap()
+                .iter()
+                .filter(|payload| payload.get("percentage_command_topic").is_some())
+                .count();
+            assert_eq!(fans, usize::from(announced), "{instance}");
+        }
+    }
+
+    /// A humidifier the bridge knows by its model is announced, with its scene
+    /// select, even when a control that shapes both cannot be read. One it
+    /// does not know by its model is held.
+    #[tokio::test]
+    async fn a_known_humidifier_is_announced_without_an_unreadable_control() {
+        for (sku, held) in [("H7160", 0), ("H9999", 2)] {
+            let (_, mut info) = crate::platform_api::test::devices_with_an_unreadable_control(
+                Some("devices.capabilities.mode"),
+            );
+            info.sku = sku.to_string();
+            info.device_type = DeviceType::Humidifier;
+            info.capabilities
+                .retain(|cap| cap.is_unreadable() || cap.instance == "powerSwitch");
+            let (state, device) = state_with(&info).await;
+            state
+                .device_mut(&info.sku, &info.device)
+                .await
+                .set_scene_catalog(SceneCatalogCache {
+                    platform_signature: None,
+                    categories: vec![SceneCatalogCategory {
+                        name: "All".to_string(),
+                        scenes: vec![SceneCatalogEntry {
+                            name: "Sunrise".to_string(),
+                            icon_urls: vec![],
+                            hint: None,
+                        }],
+                    }],
+                });
+            let mut entities = EntityList::new();
+            enumerate_entities_for_device(&device, &state, &mut entities)
+                .await
+                .unwrap();
+            assert_eq!(entities.held_len(), held, "{sku}");
+            assert_eq!(entities.state_only_len(), if held == 0 { 3 } else { 0 });
+            assert!(!entities.is_complete());
+            assert!(entities.lists_every_readable_command());
+        }
+    }
+
+    fn account_entry(sku: &str, id: &str) -> crate::undoc_api::DeviceEntry {
+        let list: crate::undoc_api::DevicesResponse =
+            crate::platform_api::from_json(include_str!("../../test-data/undoc-device-list.json"))
+                .unwrap();
+        let mut entry = list
+            .devices
+            .into_iter()
+            .find(|entry| entry.device_ext.device_settings.wifi_name.is_some())
+            .expect("the fixture lists a Wi-Fi device");
+        entry.sku = sku.to_string();
+        entry.device = id.to_string();
+        entry
+    }
+
+    /// Without account data a device is announced as on an install that has
+    /// no account configured: same names, ids and topics, no room.
+    #[tokio::test]
+    async fn without_account_data_a_device_is_announced_the_same_minus_the_room() {
+        let (neighbour, _) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+
+        let (state, device) = state_with(&neighbour).await;
+        let mut without_account = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut without_account)
+            .await
+            .unwrap();
+        assert!(without_account.len() > 3);
+        let without_account = without_account.discovery_payloads().unwrap();
+        for payload in &without_account {
+            assert_eq!(payload["device"]["name"], "Fixture neighbour");
+            assert!(
+                payload["device"].get("suggested_area").is_none(),
+                "no room is suggested: {payload}"
+            );
+        }
+
+        state
+            .device_mut(&neighbour.sku, &neighbour.device)
+            .await
+            .set_undoc_device_info(
+                account_entry(&neighbour.sku, &neighbour.device),
+                Some("Fixture room"),
+            );
+        let device = state.device_by_id(&neighbour.device).await.unwrap();
+        let mut with_account = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut with_account)
+            .await
+            .unwrap();
+        let mut with_account = with_account.discovery_payloads().unwrap();
+        for payload in &mut with_account {
+            assert_eq!(payload["device"]["suggested_area"], "Fixture room");
+            payload["device"]
+                .as_object_mut()
+                .unwrap()
+                .remove("suggested_area");
+        }
+        assert_eq!(
+            without_account, with_account,
+            "the room is the only difference"
+        );
+    }
+
+    /// A device known only from the account can only be reached over the
+    /// IoT connection. Until one is running it is not announced, and
+    /// nothing already published for it is removed.
+    #[tokio::test]
+    async fn an_account_only_device_waits_for_the_iot_connection() {
+        const ID: &str = "AA:BB:CC:DD:EE:FF:22:33";
+        let state: StateHandle = Arc::new(State::new());
+        let device = {
+            let mut device = state.device_mut("H9997", ID).await;
+            device.set_undoc_device_info(account_entry("H9997", ID), Some("Fixture room"));
+            device.clone()
+        };
+        assert!(device.is_controllable());
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert_eq!(entities.len(), 0, "no control is promised without a route");
+        assert!(!entities.is_complete(), "and nothing published is removed");
+
+        // The same device with a Platform entry does not wait.
+        let (neighbour, _) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+        let mut info = neighbour;
+        info.sku = "H9997".to_string();
+        info.device = ID.to_string();
+        state
+            .device_mut("H9997", ID)
+            .await
+            .set_http_device_info(info);
+        state
+            .device_mut("H9997", ID)
+            .await
+            .set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        let device = state.device_by_id(ID).await.unwrap();
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert!(entities.len() > 3);
     }
 
     fn music_mode_capability(instance: &str) -> DeviceCapability {
@@ -1190,8 +1616,7 @@ mod test {
     /// `Fan::new` promises a device with unusable work-mode metadata still gets
     /// its power switch, sensors and an on/off-only fan. That promise was
     /// hollow: `entities_for_work_mode(..)?` two arms later aborted the whole
-    /// device, and `enumerate_all_entites` discarded the scratch list. Found by
-    /// Copilot on PR #56.
+    /// device, and `enumerate_all_entites` discarded the scratch list.
     #[tokio::test]
     async fn a_malformed_work_mode_does_not_cost_the_device_its_other_entities() {
         let as_heater = entity_count(&h7124_with_malformed_work_mode(DeviceType::Heater)).await;
