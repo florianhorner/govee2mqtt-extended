@@ -128,12 +128,20 @@ reads it back out of the file. Supervisor pulls
 **The add-on copies its binary out of the standalone `govee2mqtt` image, and the release
 job pins which one.** `addon/Dockerfile` takes `ARG GOVEE_IMAGE`, defaulting to
 `:latest`; the `addon` job overrides it with `ghcr.io/florianhorner/govee2mqtt:${{ github.ref_name }}`.
-That pin matters because `latest` is a moving tag. The `enable=` line in `build.yml`
-restricts the explicit `latest` entry to `main`, but `docker/metadata-action`'s default
-`latest=auto` flavour still wrote `govee2mqtt:latest` on the 2026.09.16 tag build (the
-merge job's "Docker tags" output listed both the tag and `latest`), so a tag build
-reading `:latest` would package whatever was published last rather than the tagged
-commit. The job passes and the image is signed either way, so nothing flags the mismatch.
+`latest` moves only with a release tag: `flavor: latest=${{ github.ref_type == 'tag' }}` in
+`build.yml` is true there and false for every other build. A `main` build publishes
+`govee2mqtt:main`. Any `20*` tag that passes the preflight counts as a release here, even
+for a test version, so use `main` for tests. The pin still matters, because `latest` moves
+on with the next release. The job passes and the image is signed whichever image it
+packages, so nothing flags a mismatch.
+
+**A manual run publishes.** It writes `main` from `main` and a tag named after the branch
+from any other branch, so a branch called `latest` or like a release would overwrite that
+image. Never start one on a release tag: the tags from 2026.03.28 to 2026.08.06 have no
+preflight and would put old code on `latest`. Never re-run a Container Build from before
+this rule, or one of a release that is not the newest. A re-run uses the workflow of its
+own commit, and re-running a single job skips the preflight. Either way `latest` could go
+back to old code and stay there until the next release.
 
 The two image families take their tags from different places: the standalone
 `govee2mqtt` image is tagged by `merge` with the **git tag name**, while the add-on
@@ -142,13 +150,22 @@ diverged before (git tag `2026.03.22` published `govee2mqtt-amd64:2026.03.22-ba2
 `GOVEE_IMAGE` must use `github.ref_name` and the add-on tag must not.
 
 `test-addon` deliberately does not pass `GOVEE_IMAGE`, so CI still exercises the Dockerfile
-default, which is the path a Supervisor local build takes. A green `test-addon` does not
-cover the publish path, which runs only on a tag.
+default, which is the path a Supervisor local build takes. That default moves only with
+a release. If the add-on ever needs a new file from the image, add it to the image in one
+PR, then copy it and point the default at `govee2mqtt:main` in the next. In one PR
+`test-addon` stays red, and `prepare-release.sh` refuses a commit where it failed. Set
+the default back to `govee2mqtt:latest` after the next release. A green `test-addon` does
+not cover the publish path, which runs only on a tag.
 
 ### Preparing a release
 
 Run release preparation from an attached, non-`main` branch whose `HEAD` matches
-remote `main`. The local `main` branch may be stale.
+remote `main`. The local `main` branch may be stale. Use a full clone with all tags,
+made with the address that ends in `.git`. In a shallow or partial checkout the script
+can stop because the baseline tag is missing or "not an ancestor", or while it writes the
+changelog. Delete `scripts/__pycache__` if an earlier test run left it.
+`prepare-release.sh` accepts `origin` only at the exact addresses it lists.
+`validate-release-publication.sh` runs on GitHub and accepts github.com only.
 
 ```bash
 ./scripts/prepare-release.sh --check
@@ -167,7 +184,34 @@ or abandoned `20*` tag cannot truncate the generated notes.
    push URL is owned.
 3. Create and push only the printed tag. Do not use `git push --tags`.
 4. Wait for both tag-only architecture jobs to pass and confirm that both versioned images
-   exist. Then merge the metadata PR and publish the curated GitHub Release.
+   exist. Confirm that `docker buildx imagetools inspect <image>` lists `linux/amd64` and
+   `linux/arm64` for `ghcr.io/florianhorner/govee2mqtt:<tag>`, and that with
+   `--format '{{.Manifest.Digest}}'` it prints the same digest for that tag and for
+   `ghcr.io/florianhorner/govee2mqtt:latest`. Then merge the metadata PR and publish the
+   curated GitHub Release.
+
+If step 4 fails, do not merge the metadata PR. Once the `merge` job has pushed, `latest` is
+on this tag, even if the job fails after that, and stays there until the next release tag.
+
+- **A job failed, the digests differ, or an image is missing:** within a few hours of the
+  tag push, use "Re-run failed jobs". If no job failed, re-run the `merge` job, or the
+  `addon` job of a missing add-on image. Then repeat step 4. The image digests are deleted
+  after a day; without both of them, a re-run could publish `latest` for one architecture
+  only. The add-on jobs do not need them and can be re-run later.
+- **The metadata PR is already merged and an add-on image is missing:** Home Assistant
+  offers a version that cannot be installed. If a re-run does not fix it, revert that PR at
+  once.
+- **A re-run does not help:** stop, and decide how to recover before changing anything else.
+  Leave the tag where it is: GitHub blocks moving and deleting `20*` tags. If
+  `addon/config.yaml` on `main` names the tag, the next release starts from it. Otherwise
+  `prepare-release.sh` refuses the next release even from a newer commit, because the tag
+  splits the changelog into two sections and the script cannot skip it. Never merge the
+  metadata PR of a failed release to get around that: it would offer that version to every
+  add-on user.
+
+A repair release needs a later date in its tag than the bad one, because Home Assistant may
+not offer a second version with the same date; the date is that of the released commit, not
+of the day you publish.
 
 On a tag event, `build.yml` runs `scripts/validate-release-publication.sh` before any
 registry-writing job. It requires the remote tag to resolve to the checked-out commit and

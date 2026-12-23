@@ -148,6 +148,8 @@ remote_url=$(git remote get-url "$release_remote") || fail "missing $release_rem
 is_owned_remote_url() {
   case "$1" in
     https://github.com/florianhorner/govee2mqtt-extended|https://github.com/florianhorner/govee2mqtt-extended.git|git@github.com:florianhorner/govee2mqtt-extended.git|ssh://git@github.com/florianhorner/govee2mqtt-extended.git) return 0 ;;
+    # Forwards to the same fork. Exact match only; no pattern.
+    https://git.capy.ai/florianhorner/govee2mqtt-extended.git) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -424,7 +426,8 @@ cargo clippy --all -- -D warnings
 cargo clippy --all --all-features -- -D warnings
 cargo test --all -- --show-output --test-threads=1
 cargo test --all --all-features -- --show-output --test-threads=1
-python3 -m unittest scripts/test_live_2fa.py scripts/test_prepare_release.py
+# Without this, the tests leave scripts/__pycache__ and the clean check below stops.
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_live_2fa.py scripts/test_prepare_release.py
 cargo fmt --all -- --check
 
 # Close the time-of-check/time-of-use window before changing tracked files.

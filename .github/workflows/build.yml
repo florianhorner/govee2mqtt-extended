@@ -87,9 +87,13 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
+          # Same rules as the merge job, which publishes the tags. Here they
+          # only set the image's version label.
+          flavor: |
+            latest=${{ github.ref_type == 'tag' }}
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=branch,enable=${{ github.ref != 'refs/heads/main' }}
+            type=ref,event=branch
+            type=ref,event=tag
             type=ref,event=pr
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -169,10 +173,14 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
+          # Only a release tag moves latest. A main build publishes :main.
+          # Pull requests skip this job, so scripts/test_prepare_release.py
+          # guards these rules.
+          flavor: |
+            latest=${{ github.ref_type == 'tag' }}
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=branch,enable=${{ github.ref != 'refs/heads/main' }}
-            type=ref,event=tag,enable=${{ github.ref_type == 'tag' }}
+            type=ref,event=branch
+            type=ref,event=tag
             type=ref,event=pr
       - name: Login to GHCR
         if: ${{ github.event_name != 'pull_request' }}
@@ -272,10 +280,9 @@ jobs:
           # from to this tag. The merge job publishes govee2mqtt:<tag> via
           # docker/metadata-action type=ref,event=tag, and addon needs: merge,
           # so that tag exists before this step runs. Without the pin the
-          # Dockerfile default :latest applies. :latest is a moving tag that
-          # metadata-action also writes on tag builds (observed on the
-          # 2026.09.16 run), so it can only ever mean "whatever was published
-          # last", never "this tag".
+          # Dockerfile default :latest applies. The merge job moves :latest to
+          # this tag too, but the next release moves it on, so a later re-run
+          # without the pin could package the wrong release.
           build-args: |
             BUILD_FROM=ghcr.io/home-assistant/${{ matrix.arch }}-base-debian:bookworm
             GOVEE_IMAGE=ghcr.io/florianhorner/govee2mqtt:${{ github.ref_name }}
@@ -286,10 +293,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs:
       # Note! Despite the dependency edge here to the build steps above,
-      # this test-addon build flow will build the addon from the latest
-      # images that were published to ghcr.io, which is NOT the ones we
-      # build here because we don't push those when we trigger the conditions
-      # for this to build.
+      # this test-addon build flow will build the addon from :latest, which
+      # moves only with a release, and NOT from the images we build here.
       # Thats "OK" because the addon build doesn't actually run anything
       # from that container image.
       # The test-addon flow is validating that the addon build configuration
