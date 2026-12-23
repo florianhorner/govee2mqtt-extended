@@ -1,5 +1,7 @@
 use crate::lan_api::Client as LanClient;
-use crate::platform_api::{DeviceType, GoveeApiClient, HttpDeviceInfo};
+use crate::platform_api::{
+    DeviceListFetch, DeviceType, GoveeApiClient, HttpDeviceInfo, LEGACY_DEVICE_LIST_FETCHED_AT_MS,
+};
 use crate::service::device::Device;
 use crate::service::hass::spawn_hass_integration;
 use crate::service::http::run_http_server;
@@ -134,8 +136,13 @@ async fn enumerate_devices_via_platform_api(
 
     log::info!("Querying platform API for device list");
     let list = client.get_device_list().await?;
+    record_device_list(&state, list).await;
+    Ok(())
+}
+
+async fn record_device_list(state: &StateHandle, list: DeviceListFetch) {
     update_platform_devices(
-        &state,
+        state,
         list.devices,
         list.fetched_at_ms,
         |device_id| {
@@ -153,7 +160,16 @@ async fn enumerate_devices_via_platform_api(
         },
     )
     .await;
-    Ok(())
+    // A device whose entry in this list could not be read keeps the description
+    // it has. After a restart it has none, so an earlier list's stands in. Its
+    // age is unknown here, so discovery removes no control because of it.
+    for info in list.unreadable {
+        let mut device = state.device_mut(&info.sku, &info.device).await;
+        if device.http_device_info.is_none() {
+            device.set_http_device_info(info);
+            device.http_device_list_fetched_at_ms = Some(LEGACY_DEVICE_LIST_FETCHED_AT_MS);
+        }
+    }
 }
 
 async fn update_platform_devices<P, PFut, F, Fut>(
@@ -550,6 +566,38 @@ mod test {
         renamed.device_name = "Renamed purifier".to_string();
         update_platform_devices(&state, vec![renamed], 3, no_pending, notify).await;
         assert_eq!(notified.lock().await.len(), 2, "a changed device refreshes");
+    }
+
+    #[tokio::test]
+    async fn an_earlier_description_only_fills_in_for_a_device_without_one() {
+        let earlier = purifier().http_device_info.unwrap();
+        let state = Arc::new(crate::service::state::State::new());
+        let unreadable = DeviceListFetch {
+            fetched_at_ms: 9,
+            devices: vec![],
+            unreadable: vec![earlier.clone()],
+        };
+        record_device_list(&state, unreadable.clone()).await;
+        let restarted = state.device_by_id(&earlier.device).await.unwrap();
+        assert_eq!(restarted.name(), earlier.device_name);
+        assert_eq!(
+            restarted.http_device_list_fetched_at_ms,
+            Some(LEGACY_DEVICE_LIST_FETCHED_AT_MS),
+            "no evidence that a control was removed"
+        );
+
+        let mut current = earlier.clone();
+        current.device_name = "Renamed purifier".to_string();
+        let readable = DeviceListFetch {
+            fetched_at_ms: 7,
+            devices: vec![current],
+            unreadable: vec![],
+        };
+        record_device_list(&state, readable).await;
+        record_device_list(&state, unreadable).await;
+        let running = state.device_by_id(&earlier.device).await.unwrap();
+        assert_eq!(running.name(), "Renamed purifier");
+        assert_eq!(running.http_device_list_fetched_at_ms, Some(7));
     }
 
     #[test]

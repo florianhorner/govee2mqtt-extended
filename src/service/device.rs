@@ -115,6 +115,8 @@ pub struct Device {
     active_scene: Option<String>,
     /// Cached scene catalog to avoid repeated API calls during state notifications
     scene_catalog_cache: Option<SceneCatalogCache>,
+    /// Set while Govee's list of DIY scenes cannot be fetched: when to ask again.
+    pub diy_scenes_retry_at: Option<DateTime<Utc>>,
 
     /// Sensitivity applied the next time a `Music:` effect is selected.
     ///
@@ -625,6 +627,16 @@ impl Device {
     /// MQTT cache-purge button, which otherwise only clears the on-disk cache.
     pub fn clear_scene_catalog(&mut self) {
         self.scene_catalog_cache = None;
+    }
+
+    /// Whether the cached scene catalog lacks the DIY scenes. A complete catalog
+    /// fetched before they failed is kept, with its signature.
+    pub fn scene_catalog_lacks_diy(&self) -> bool {
+        self.diy_scenes_retry_at.is_some()
+            && self
+                .scene_catalog_cache
+                .as_ref()
+                .is_some_and(|catalog| catalog.platform_signature.is_none())
     }
 
     /// Records the active scene name the bridge just applied, or clears it.

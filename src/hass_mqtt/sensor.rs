@@ -512,12 +512,7 @@ impl EntityInstance for SceneInfoSensor {
         // config goes out (registration, or first announcement at runtime),
         // not on every state change. HA automations can subscribe to it.
         if let Some(device) = self.state.device_by_id(&self.device_id).await {
-            let catalog = self
-                .state
-                .device_list_scenes_categorized(&device)
-                .await
-                .unwrap_or_default();
-            if !catalog.is_empty() {
+            if let Some(catalog) = self.state.retainable_scene_catalog(&device).await {
                 let catalog_topic = format!("gv2mqtt/{}/scene-catalog", self.device_topic_id);
                 if let Err(err) = client.publish_obj_retained(&catalog_topic, &catalog).await {
                     log::warn!("Failed to publish scene catalog: {err:#}");
