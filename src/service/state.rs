@@ -342,8 +342,26 @@ impl State {
         self.hass_client.lock().await.clone()
     }
 
-    pub async fn set_iot_client(&self, client: IotClient) {
-        self.iot_client.lock().await.replace(client);
+    /// Make this the IoT connection unless one is already running. Checked
+    /// and set under one lock, so two starts cannot both succeed.
+    pub async fn install_iot_client(&self, client: IotClient) -> bool {
+        let mut current = self.iot_client.lock().await;
+        if current.is_some() {
+            return false;
+        }
+        current.replace(client);
+        true
+    }
+
+    /// Drop the IoT connection if it is still the given one.
+    pub async fn retire_iot_client(&self, session: u64) {
+        let mut current = self.iot_client.lock().await;
+        if current
+            .as_ref()
+            .is_some_and(|client| client.session() == session)
+        {
+            current.take();
+        }
     }
 
     pub async fn get_iot_client(&self) -> Option<IotClient> {
@@ -1818,9 +1836,11 @@ mod tests {
         {
             let (port, _published) = spawn_capturing_broker();
             let state = State::new();
-            state
-                .set_iot_client(IotClient::from_client(connected_client(port).await))
-                .await;
+            assert!(
+                state
+                    .install_iot_client(IotClient::from_client(connected_client(port).await))
+                    .await
+            );
             for id in [first, late] {
                 state.device_mut("H605C", id).await.video_power_off = owed;
             }
@@ -1897,9 +1917,11 @@ mod tests {
             let (state, captured, fail_power) = dark_strip_left_lit().await;
             fail_power.store(fails, std::sync::atomic::Ordering::SeqCst);
             let (port, published) = spawn_capturing_broker();
-            state
-                .set_iot_client(IotClient::from_client(connected_client(port).await))
-                .await;
+            assert!(
+                state
+                    .install_iot_client(IotClient::from_client(connected_client(port).await))
+                    .await
+            );
             state
                 .device_mut("H605C", first)
                 .await

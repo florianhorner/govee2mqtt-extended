@@ -9,7 +9,9 @@ configuration:
     name: Govee Account Email
     description: >-
       Your Govee account email address. Needed for room names, scenes,
-      and devices without LAN support. Requires internet on startup.
+      and devices without LAN support. Without internet at startup, rooms,
+      Tap-to-Run and devices known only from this account wait until Govee
+      can be reached.
   govee_password:
     name: Govee Account Password
     description: >-

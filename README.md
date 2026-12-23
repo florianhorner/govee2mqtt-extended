@@ -47,7 +47,7 @@ Once discovery finishes, look for your device in Home Assistant’s MQTT integra
 
 ## Have a question?
 
-If a device doesn’t appear, check that both sides use the same MQTT broker, then look for connection or discovery errors in the bridge logs. If the bridge won’t start and your account has an H66A1 TV Backlight 3 Pro, see the [open startup issue](https://github.com/florianhorner/govee2mqtt-extended/issues/68). If a Tap-to-Run shortcut is listed but won’t run, check the logs for a Govee sign-in error. Don’t use **Purge Caches** to fix a sign-in outage: it clears the saved login and can leave shortcuts listed but unable to run.
+If a device doesn’t appear, check that both sides use the same MQTT broker, then look for connection or discovery errors in the bridge logs. If your account has an H66A1 TV Backlight 3 Pro and its light or one of its controls is missing, see [what the bridge does with a control it can’t read](docs/FAQ.md#the-log-says-the-govee-sign-in-failed-or-a-device-list-could-not-be-read) and the [H66A1 report](https://github.com/florianhorner/govee2mqtt-extended/issues/68). If a Tap-to-Run shortcut is listed but won’t run, check the logs for a Govee sign-in error. Don’t use **Purge Caches** to fix a sign-in outage: it clears the saved login and can leave shortcuts listed but unable to run.
 
 - [Is my device supported?](docs/SKUS.md)
 - [Frequently asked questions](docs/FAQ.md)

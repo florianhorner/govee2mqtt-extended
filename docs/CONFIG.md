@@ -35,8 +35,8 @@ details on how your data is used.*
 If your Govee account requires two-factor authentication:
 
 1. **Start without a code.** Leave `govee_2fa_code` or `GOVEE_2FA_CODE` unset and
-   start Govee2MQTT. On status **454**, it requests a code by email. Retries for
-   the same account reuse that request for 15 minutes.
+   start Govee2MQTT. On status **454**, it requests a code by email. Restarts
+   within 15 minutes reuse that request.
 2. **Set the code.** In Home Assistant, paste it into `govee_2fa_code`. In
    Docker, set `GOVEE_2FA_CODE` in your `.env`. Govee codes expire after
    **about 15 minutes**.
@@ -62,20 +62,31 @@ one for 15 minutes, because a second code invalidates the first — so restartin
 inside that window will not send a new email.
 
 In both cases the 2FA instructions above still apply and `govee_2fa_code` is
-still the setting to fill in. Do **not** follow the "remove your Govee API
-credentials" suggestion that appears further down that log message — that
-disables cloud control entirely and is not the fix for a 2FA prompt.
+still the setting to fill in.
 
-**More than one email.** Two emails can arrive close together, because parts of
-Govee2MQTT such as Tap-to-Run and device discovery can sign in at the same
-moment, and Purge Caches clears the 15-minute request record. Until you restart
-with a code, a running bridge asks for a new one about every 20 minutes, and
-each new email makes the previous code invalid.
-Use the code from the newest email; the earlier one no longer works.
+**While the code is missing, the bridge keeps running.** Only the sign-in at
+startup asks Govee to email a code. The retry every 10 minutes and the
+Tap-to-Run lookups never do; when Govee asks them for 2FA the log says
+`No email was requested`, and a restart without a code is what requests one.
+Once Govee has asked for a code, or has not accepted the configured one, the
+running bridge does not send the sign-in again: the next sign-in is the one at
+the next restart. The same holds for a wrong email or password.
+A configured code is used once, by the sign-in at startup. If that sign-in
+failed for another reason, such as an outage, restart again while the code is
+still valid.
+Devices reachable over LAN or the Platform API keep working in the meantime;
+see [the FAQ](FAQ.md#the-log-says-the-govee-sign-in-failed-or-a-device-list-could-not-be-read)
+for what waits on the sign-in. Keep your credentials configured.
+
+**More than one email.** A running bridge never asks for another email, but each
+restart without a code can, once the 15-minute request record has expired, or
+Purge Caches or a rejected code has cleared it. Each new email makes the previous
+code invalid. Use the code from the newest email; the earlier one no longer works.
 
 > **Note on token refresh:** Govee's session tokens last days, sometimes weeks.
-> When a later login requires 2FA, repeat the steps above. If Home Assistant
-> stops seeing Govee devices, check the add-on logs for status 454 or 455.
+> When a later login requires 2FA, repeat the steps above. If rooms, Tap-to-Run
+> or devices known only from the Govee account are missing, look for a 2FA
+> message in the add-on log.
 
 ## LAN API Control
 

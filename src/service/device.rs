@@ -263,7 +263,10 @@ impl Device {
             id.push(c.to_ascii_uppercase());
         }
 
-        format!("{}_{}", self.sku, &id[id.len().saturating_sub(4)..])
+        // Govee sends the id, so do not assume that its last four bytes
+        // start at a character.
+        let tail = id.char_indices().rev().nth(3).map_or(0, |(at, _)| at);
+        format!("{}_{}", self.sku, &id[tail..])
     }
 
     pub fn preferred_poll_interval(&self) -> chrono::Duration {
@@ -926,11 +929,15 @@ impl Device {
     pub fn may_have_scenes(&self) -> bool {
         self.http_device_info.as_ref().is_none_or(|info| {
             info.capabilities.iter().any(|cap| {
+                // A control whose type could not be read may be one of these.
+                let kind = cap.unreadable_category().unwrap_or(Some(cap.kind.clone()));
                 matches!(
-                    cap.kind,
-                    DeviceCapabilityKind::DynamicScene
-                        | DeviceCapabilityKind::DynamicSetting
-                        | DeviceCapabilityKind::Mode
+                    kind,
+                    None | Some(
+                        DeviceCapabilityKind::DynamicScene
+                            | DeviceCapabilityKind::DynamicSetting
+                            | DeviceCapabilityKind::Mode
+                    )
                 )
             })
         })
@@ -1127,6 +1134,31 @@ mod test {
 
         let device = Device::new("H6127", "ce");
         assert_eq!(device.name(), "H6127_CE");
+    }
+
+    #[test]
+    fn an_id_that_is_not_ascii_still_gives_a_name() {
+        assert_eq!(Device::new("H6127", "é123").name(), "H6127_é123");
+        assert_eq!(Device::new("H6127", "00é123").name(), "H6127_é123");
+        assert_eq!(Device::new("H6127", "").name(), "H6127_");
+    }
+
+    /// A failed scene lookup is an error for a device that can have scenes. A
+    /// scene control this version cannot read says that it can.
+    #[test]
+    fn a_device_may_have_scenes_it_lists_in_an_unreadable_form() {
+        for (control_type, expected) in [
+            (None, false),
+            (Some("devices.capabilities.dynamic_scene"), true),
+            (Some("devices.capabilities.fixture_unknown"), true),
+        ] {
+            let (_, mut info) =
+                crate::platform_api::test::devices_with_an_unreadable_control(control_type);
+            info.capabilities.retain(DeviceCapability::is_unreadable);
+            let mut device = Device::new(&info.sku, &info.device);
+            device.set_http_device_info(info);
+            assert_eq!(device.may_have_scenes(), expected, "{control_type:?}");
+        }
     }
 
     #[test]

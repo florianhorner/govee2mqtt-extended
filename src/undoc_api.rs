@@ -111,10 +111,16 @@ fn normalize_2fa_code(raw: Option<String>) -> Option<String> {
 /// API. The 454/455 cases are handled separately via `build_2fa_error` so
 /// they never hit this branch.
 fn classify_login_http_error(status_code: u16, message: String) -> anyhow::Error {
+    // Reads as the message alone; the status rides along so the reason for
+    // a failed sign-in can be reported without quoting that message.
+    let failure: anyhow::Error = match reqwest::StatusCode::from_u16(status_code) {
+        Ok(status) => crate::platform_api::HttpStatusFailure::new(status, message).into(),
+        Err(_) => anyhow::anyhow!("{message}"),
+    };
     if (500..600).contains(&status_code) {
-        NoCacheError(anyhow::anyhow!("{message}")).into()
+        NoCacheError(failure).into()
     } else {
-        anyhow::anyhow!("{message}")
+        failure
     }
 }
 
@@ -124,6 +130,60 @@ struct TwoFactorLoginError {
     status: u64,
     code_was_set: bool,
     message: &'static str,
+}
+
+/// Govee answered the sign-in with HTTP 200 and a status of its own in the
+/// body that is neither success nor a 2FA condition: a wrong email or
+/// password arrives this way. Reads exactly as the message it carries; the
+/// status lets the reason be reported without quoting that message.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct LoginRejected {
+    status: u64,
+    message: String,
+}
+
+/// A sign-in Govee refused for good: a wrong email or password, a 2FA code
+/// that is required, or one Govee did not accept. Only a corrected
+/// configuration and a restart can clear these, so the client that got the
+/// answer remembers it and does not send the sign-in again.
+struct RememberedRefusal {
+    /// Why, in the words of `govee_failure_reason`: safe to log.
+    reason: String,
+    /// Whether the one log message that tells the user has been claimed.
+    reported: bool,
+}
+
+/// Returned in place of a sign-in once Govee has refused one for good.
+/// Nothing was sent to Govee.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Govee refused this account sign-in earlier, so it is not sent again \
+     until the bridge is restarted. {reason}"
+)]
+struct SignInNotRetried {
+    reason: String,
+}
+
+/// Whether a failed sign-in is one that waiting cannot clear. Govee's own
+/// answer decides: status 454 or 455 (a 2FA code is required, or was not
+/// accepted), or another 4xx status in the body of an HTTP 200, which is how
+/// a wrong email or password arrives. Everything else stays retryable,
+/// because it can clear on its own: no connection, an HTTP error status,
+/// throttling (429), a 5xx status, or an answer this version cannot read.
+fn is_lasting_refusal(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let cause = match cause.downcast_ref::<NoCacheError>() {
+            Some(no_cache) => no_cache.0.root_cause(),
+            None => cause,
+        };
+        cause.downcast_ref::<TwoFactorLoginError>().is_some()
+            || cause
+                .downcast_ref::<LoginRejected>()
+                .is_some_and(|rejected| {
+                    (400..=499).contains(&rejected.status) && rejected.status != 429
+                })
+    })
 }
 
 /// A verification request that failed *without* proving the email was not sent:
@@ -337,6 +397,82 @@ fn build_2fa_request_failed_error() -> NoCacheError {
     )
 }
 
+/// The 454 guidance for a sign-in that must not ask for an email: the
+/// periodic retry and lookups made while the bridge is serving.
+fn build_2fa_no_request_error() -> NoCacheError {
+    NoCacheError(
+        TwoFactorLoginError {
+            status: 454,
+            code_was_set: false,
+            message: "Govee requires 2FA verification for this sign-in. No \
+                      email was requested, because this was a background \
+                      retry. Restart without a code to have one emailed, \
+                      then set govee_2fa_code in the add-on configuration \
+                      (or GOVEE_2FA_CODE) and restart within about 15 minutes.",
+        }
+        .into(),
+    )
+}
+
+/// Marks a failed request for the account's device list. Govee had accepted
+/// the sign-in by then, so a refusal here says nothing about the email or
+/// password.
+#[derive(Debug, thiserror::Error)]
+#[error("requesting the account's device list")]
+struct AccountListRequest;
+
+/// Why the Govee account could not be used, in words that are safe to log:
+/// fixed text and an HTTP status, never a response body, address or token.
+pub fn govee_failure_reason(err: &anyhow::Error) -> String {
+    if crate::cache::is_cached_failure(err) {
+        return "The sign-in failed moments ago and was not sent again.".to_string();
+    }
+    for cause in err.chain() {
+        let cause = match cause.downcast_ref::<NoCacheError>() {
+            Some(no_cache) => no_cache.0.root_cause(),
+            None => cause,
+        };
+        if let Some(two_factor) = cause.downcast_ref::<TwoFactorLoginError>() {
+            return two_factor.message.to_string();
+        }
+        if let Some(refused) = cause.downcast_ref::<SignInNotRetried>() {
+            return refused.reason.clone();
+        }
+        if let Some(rejected) = cause.downcast_ref::<LoginRejected>() {
+            return sign_in_status_reason("status", rejected.status);
+        }
+        if let Some(failure) = cause.downcast_ref::<crate::platform_api::HttpStatusFailure>() {
+            let status = failure.status().as_u16();
+            if status < 500 && err.downcast_ref::<AccountListRequest>().is_some() {
+                return request_refused_reason(status);
+            }
+            return sign_in_status_reason("HTTP", status.into());
+        }
+        if let Some(failure) = cause.downcast_ref::<crate::platform_api::HttpRequestFailed>() {
+            return request_refused_reason(failure.status().as_u16());
+        }
+        if cause.downcast_ref::<reqwest::Error>().is_some() {
+            return "Govee's account service could not be reached.".to_string();
+        }
+    }
+    "Govee's account service gave an answer this version could not use.".to_string()
+}
+
+fn request_refused_reason(status: u16) -> String {
+    format!("Govee's account service refused the request (status {status}).")
+}
+
+fn sign_in_status_reason(kind: &str, status: u64) -> String {
+    match status {
+        429 => format!("Govee is limiting sign-ins for this account ({kind} {status})."),
+        400..=499 => format!(
+            "Govee rejected the account sign-in ({kind} {status}). Check \
+             the configured email and password."
+        ),
+        _ => format!("Govee's account service is failing ({kind} {status})."),
+    }
+}
+
 /// Validate the body because Govee may return HTTP 200 for a failed request.
 ///
 /// Both failure paths are `VerificationDeliveryUnknown`, not plain errors:
@@ -504,6 +640,19 @@ pub struct GoveeUndocumentedApi {
     /// subsequent token refreshes. A later 2FA challenge requires another code.
     code: std::sync::Mutex<Option<String>>,
     client_id: String,
+    /// Whether a login that Govee answers with "2FA required" may ask Govee
+    /// to email a verification code. Only the sign-in at startup may: a
+    /// code mailed by a background retry would arrive unasked, and replace
+    /// the one the user is about to type in.
+    request_verification_email: bool,
+    /// Set when Govee refuses a sign-in for good, and shared by every clone:
+    /// the periodic retry, the Tap-to-Run lookups and the web UI then stop
+    /// signing in together. Nothing clears it; a restart builds a new client.
+    refusal: std::sync::Arc<std::sync::Mutex<Option<RememberedRefusal>>>,
+    /// Per-client and test-only, so a loopback fixture cannot redirect
+    /// other clients running in parallel.
+    #[cfg(test)]
+    api_base: Option<String>,
 }
 
 impl Clone for GoveeUndocumentedApi {
@@ -515,8 +664,22 @@ impl Clone for GoveeUndocumentedApi {
                 self.code.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             ),
             client_id: self.client_id.clone(),
+            request_verification_email: self.request_verification_email,
+            refusal: self.refusal.clone(),
+            #[cfg(test)]
+            api_base: self.api_base.clone(),
         }
     }
+}
+
+const SERVER: &str = "https://app2.govee.com";
+
+/// A test that names no server of its own gets an address where nothing
+/// answers, so no test signs in to Govee or asks it for anything.
+fn server_url(path: &str) -> String {
+    #[cfg(test)]
+    const SERVER: &str = test::NO_SERVER;
+    format!("{SERVER}{path}")
 }
 
 impl GoveeUndocumentedApi {
@@ -530,7 +693,47 @@ impl GoveeUndocumentedApi {
             password,
             code: std::sync::Mutex::new(None),
             client_id,
+            request_verification_email: true,
+            refusal: Default::default(),
+            #[cfg(test)]
+            api_base: None,
         }
+    }
+
+    /// Why this client no longer signs in, if Govee has refused it for good.
+    pub fn sign_in_refusal(&self) -> Option<String> {
+        let refusal = self.refusal.lock().unwrap_or_else(|e| e.into_inner());
+        refusal.as_ref().map(|refusal| refusal.reason.clone())
+    }
+
+    /// The reason for a remembered refusal, handed out once: whoever gets it
+    /// logs what the user must do, and nobody logs it a second time.
+    pub fn take_refusal_notice(&self) -> Option<String> {
+        let mut refusal = self.refusal.lock().unwrap_or_else(|e| e.into_inner());
+        let refusal = refusal.as_mut().filter(|refusal| !refusal.reported)?;
+        refusal.reported = true;
+        Some(refusal.reason.clone())
+    }
+
+    /// A client for sign-ins nobody is waiting on: the periodic retry and
+    /// lookups made while serving. It never asks Govee to email a code.
+    pub fn without_verification_requests(mut self) -> Self {
+        self.request_verification_email = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_api_base_for_test<B: Into<String>>(mut self, api_base: B) -> Self {
+        self.api_base = Some(api_base.into());
+        self
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        #[cfg(test)]
+        if let Some(base) = &self.api_base {
+            return format!("{base}{path}");
+        }
+        server_url(path)
     }
 
     /// Builder-style setter for the 2FA verification code. Pass `None` if 2FA is
@@ -562,7 +765,7 @@ impl GoveeUndocumentedApi {
                 let response = reqwest::Client::builder()
                     .timeout(Duration::from_secs(30))
                     .build()?
-                    .request(Method::GET, "https://app2.govee.com/app/v1/account/iot/key")
+                    .request(Method::GET, self.endpoint("/app/v1/account/iot/key"))
                     .header("Authorization", format!("Bearer {token}"))
                     .header("appVersion", APP_VERSION)
                     .header("clientId", &self.client_id)
@@ -619,7 +822,7 @@ impl GoveeUndocumentedApi {
         client
             .request(
                 Method::POST,
-                "https://app2.govee.com/account/rest/account/v1/verification",
+                self.endpoint("/account/rest/account/v1/verification"),
             )
             .header("appVersion", APP_VERSION)
             .header("clientId", &self.client_id)
@@ -742,12 +945,10 @@ impl GoveeUndocumentedApi {
     ///
     /// Best-effort, not a lock: `cache_get_inner` builds a fresh `Topic` (and so
     /// a fresh per-key listener map) on every call, so two concurrent logins
-    /// could both miss the marker. Initial discovery in `serve` is sequential
-    /// and bails before the periodic discovery task is spawned. After that,
-    /// the Tap-to-Run fetch (HA registration, the web UI's one-click
-    /// endpoints, scene commands) also calls `login_account_cached`. If the
-    /// cached account login has expired and Govee asks for 2FA, one of those
-    /// racing the periodic discovery can send a second email.
+    /// could both miss the marker. In `serve` only the sign-in at startup may
+    /// request an email, and it runs alone: the client kept for the periodic
+    /// retry and the Tap-to-Run fetch is built `without_verification_requests`.
+    /// Two processes signing in at the same moment can still both send one.
     async fn request_2fa_code_cached<Fut>(
         &self,
         cache: &sqlite_cache::Cache,
@@ -818,13 +1019,14 @@ impl GoveeUndocumentedApi {
                 );
             }
         }
+        if status == 454 && !code_was_set && !self.request_verification_email {
+            return Ok(Some(build_2fa_no_request_error()));
+        }
         if status == 454 && !code_was_set {
-            // A failed request must never replace the 454 guidance. serve.rs
-            // appends ISSUE_76_EXPLANATION to whatever surfaces here, and that
-            // text tells the user to remove their Govee credentials and drop to
-            // LAN-only -- ruinous advice for someone who only needed to paste a
-            // code. Log the transport failure, then return guidance that names
-            // the setting without claiming that an email was requested.
+            // A failed request must never replace the 454 guidance: the user
+            // only needs to paste a code. Log the transport failure, then
+            // return guidance that names the setting without claiming that an
+            // email was requested.
             if let Err(err) = request_code.await {
                 log::warn!(
                     "Could not request a Govee 2FA verification code: {err:#}. \
@@ -845,7 +1047,7 @@ impl GoveeUndocumentedApi {
             .build()?
             .request(
                 Method::POST,
-                "https://app2.govee.com/account/rest/account/v2/login",
+                self.endpoint("/account/rest/account/v2/login"),
             )
             .header("appVersion", APP_VERSION)
             .header("clientId", &self.client_id)
@@ -888,7 +1090,16 @@ impl GoveeUndocumentedApi {
             return Err(classify_login_http_error(status.as_u16(), msg));
         }
 
-        let resp = parse_login_response(&url, &body_bytes)?;
+        let resp = parse_login_response(&url, &body_bytes).map_err(|err| {
+            match classify_login_status(&body_bytes) {
+                Some(status) if status != 200 => LoginRejected {
+                    status,
+                    message: format!("{err:#}"),
+                }
+                .into(),
+                _ => err,
+            }
+        })?;
 
         let ttl =
             Duration::from_secs(resp.client.token_expire_cycle as u64).max(Duration::from_secs(60));
@@ -896,8 +1107,14 @@ impl GoveeUndocumentedApi {
         Ok(CacheComputeResult::WithTtl(resp.client, ttl))
     }
 
+    /// The account sign-in every part of the bridge shares. Once Govee has
+    /// refused it for good, this returns the remembered reason and sends
+    /// nothing, until the process restarts.
     pub async fn login_account_cached(&self) -> anyhow::Result<LoginAccountResponse> {
-        cache_get(
+        if let Some(reason) = self.sign_in_refusal() {
+            return Err(SignInNotRetried { reason }.into());
+        }
+        let result = cache_get(
             CacheGetOptions {
                 topic: "undoc-api",
                 key: "account-info",
@@ -913,7 +1130,17 @@ impl GoveeUndocumentedApi {
             },
             async { self.login_account_impl().await },
         )
-        .await
+        .await;
+        if let Err(err) = &result {
+            if is_lasting_refusal(err) {
+                let mut refusal = self.refusal.lock().unwrap_or_else(|e| e.into_inner());
+                refusal.get_or_insert_with(|| RememberedRefusal {
+                    reason: govee_failure_reason(err),
+                    reported: false,
+                });
+            }
+        }
+        result
     }
 
     #[allow(dead_code)]
@@ -926,10 +1153,7 @@ impl GoveeUndocumentedApi {
         Ok(reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?
-            .request(
-                Method::POST,
-                "https://app2.govee.com/device/rest/devices/v1/list",
-            )
+            .request(Method::POST, self.endpoint("/device/rest/devices/v1/list"))
             .header("Authorization", format!("Bearer {token}"))
             .header("appVersion", APP_VERSION)
             .header("clientId", &self.client_id)
@@ -946,9 +1170,16 @@ impl GoveeUndocumentedApi {
             self.invalidate_account_login();
         }
 
-        let resp: DevicesResponse = http_response_body(response).await?;
-
-        Ok(resp)
+        // Govee can also put the 401 in the body of an HTTP 200. Either way
+        // the token is dead, and the next attempt has to sign in again.
+        http_response_body(response).await.map_err(|err| {
+            if crate::platform_api::HttpRequestFailed::from_err(&err)
+                .is_some_and(|failed| failed.status() == reqwest::StatusCode::UNAUTHORIZED)
+            {
+                self.invalidate_account_login();
+            }
+            err.context(AccountListRequest)
+        })
     }
 
     /// Fetches the account device list as raw JSON instead of the typed
@@ -992,9 +1223,7 @@ impl GoveeUndocumentedApi {
                     .build()?
                     .request(
                         Method::GET,
-                        format!(
-                            "https://app2.govee.com/appsku/v1/light-effect-libraries?sku={sku}"
-                        ),
+                        server_url(&format!("/appsku/v1/light-effect-libraries?sku={sku}")),
                     )
                     .header("AppVersion", APP_VERSION)
                     .header("User-Agent", user_agent())
@@ -1050,6 +1279,15 @@ impl GoveeUndocumentedApi {
     /// token follows the approach of UPEngineer's fix for upstream
     /// wez/govee2mqtt#737 and of homebridge-govee.
     pub async fn get_saved_one_click_shortcuts(&self) -> anyhow::Result<Vec<OneClickComponent>> {
+        // A refused sign-in is not sent again before a restart, so there is
+        // nothing to refresh. Leave the cache as it is: a failure recorded
+        // now would still hide the shortcuts after a restart that signs in.
+        if let Some(reason) = self.sign_in_refusal() {
+            let cache = CACHE.load();
+            let options = one_click_cache_options();
+            return crate::cache::read_cached_value(&cache, options.topic, options.key)
+                .ok_or_else(|| SignInNotRetried { reason }.into());
+        }
         cache_get(
             one_click_cache_options(),
             fetch_one_clicks_with(
@@ -1079,10 +1317,7 @@ impl GoveeUndocumentedApi {
         token: &str,
     ) -> anyhow::Result<reqwest::Request> {
         Ok(client
-            .request(
-                Method::GET,
-                "https://app2.govee.com/bff-app/v1/exec-plat/home",
-            )
+            .request(Method::GET, self.endpoint("/bff-app/v1/exec-plat/home"))
             .header("Authorization", format!("Bearer {token}"))
             .header("appVersion", APP_VERSION)
             .header("clientId", &self.client_id)
@@ -1469,7 +1704,6 @@ pub struct GroupEntry {
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 pub struct DeviceEntry {
     pub attributes_id: u32,
     pub device_id: Option<u32>,
@@ -1508,7 +1742,6 @@ impl DeviceEntry {
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 pub struct DeviceEntryExt {
     #[serde(deserialize_with = "embedded_json", serialize_with = "as_json")]
     pub device_settings: DeviceSettings,
@@ -1520,7 +1753,6 @@ pub struct DeviceEntryExt {
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 pub struct DeviceSettings {
     /// Maybe be absent for BLE devices
     pub wifi_name: Option<String>,
@@ -1592,7 +1824,6 @@ pub struct DeviceSettings {
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 pub struct ExtResources {
     pub sku_url: Option<String>,
     pub head_on_img_new: Option<String>,
@@ -1605,7 +1836,6 @@ pub struct ExtResources {
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 pub struct LastDeviceData {
     pub online: Option<bool>,
     pub bind: Option<bool>,
@@ -1898,10 +2128,645 @@ fn is_zero(value: &JsonValue) -> bool {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
     use crate::platform_api::from_json;
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// What the loopback account service answers next.
+    #[derive(Clone)]
+    pub(crate) struct AccountReplies {
+        /// HTTP status and body for the sign-in request.
+        pub login: (u16, String),
+        /// HTTP status and body for the device list request.
+        pub devices: (u16, String),
+    }
+
+    pub(crate) const SIGN_IN_NEEDS_2FA: &str = r#"{"status":454,"message":"fixture"}"#;
+
+    pub(crate) fn sign_in_ok() -> String {
+        json!({
+            "status": 200,
+            "message": "fixture",
+            "client": {
+                "A": "fixture", "B": "fixture", "accountId": 1, "client": "fixture",
+                "isSavvyUser": false, "token": "fixture-token", "tokenExpireCycle": 3600,
+                "topic": "GA/fixture-account",
+            }
+        })
+        .to_string()
+    }
+
+    /// A loopback stand-in for Govee's account service: sign-in, the 2FA
+    /// email request and the device list. Returns its address, the replies
+    /// (which a test may swap) and the paths requested so far. It runs on
+    /// its own thread, so it outlives the runtime of the test that made it.
+    pub(crate) fn account_service(
+        replies: AccountReplies,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<AccountReplies>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind account fixture");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(replies));
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (served, seen) = (replies.clone(), requested.clone());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = vec![];
+                let mut buf = [0u8; 4096];
+                // Headers, then as much body as Content-Length announces.
+                let (head_end, length) = loop {
+                    let Ok(read) = stream.read(&mut buf) else {
+                        break (0, 0);
+                    };
+                    if read == 0 {
+                        break (0, 0);
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..at]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (at + 4, length);
+                    }
+                };
+                while head_end > 0 && request.len() < head_end + length {
+                    match stream.read(&mut buf) {
+                        Ok(read) if read > 0 => request.extend_from_slice(&buf[..read]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&request);
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let replies = served.lock().unwrap().clone();
+                let (status, body) = match path.as_str() {
+                    "/account/rest/account/v2/login" => replies.login,
+                    "/account/rest/account/v1/verification" => {
+                        (200, r#"{"status":200,"message":"fixture"}"#.to_string())
+                    }
+                    "/device/rest/devices/v1/list" => replies.devices,
+                    _ => (404, "{}".to_string()),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, replies, requested)
+    }
+
+    /// Port 1 of this host. Nothing listens there, so a request fails at once.
+    pub(crate) const NO_SERVER: &str = "http://127.0.0.1:1";
+
+    /// The shortcut list is missing and nobody is signed in, which is when a
+    /// lookup signs in. A test that leaves out its own server must not reach
+    /// Govee then.
+    #[tokio::test]
+    async fn a_test_without_its_own_server_cannot_reach_govee() {
+        let _guard = account_cache_guard().await;
+        let api = GoveeUndocumentedApi::new("", uuid::Uuid::new_v4().to_string());
+        for path in [
+            "/account/rest/account/v2/login",
+            "/account/rest/account/v1/verification",
+            "/device/rest/devices/v1/list",
+            "/app/v1/account/iot/key",
+        ] {
+            assert_eq!(api.endpoint(path), format!("{NO_SERVER}{path}"));
+        }
+        let shortcuts = api
+            .build_one_click_request(&reqwest::Client::new(), "token")
+            .unwrap();
+        assert_eq!(shortcuts.url().host_str(), Some("127.0.0.1"));
+
+        let err = api.parse_one_clicks().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("{NO_SERVER}/account/rest/account/v2/login")),
+            "the lookup got as far as the sign-in: {err:#}"
+        );
+        let err = GoveeUndocumentedApi::get_scenes_for_device("TEST-NO-SERVER")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(NO_SERVER), "{err:#}");
+        crate::cache::invalidate_key("undoc-api", "one-click-shortcuts").ok();
+        crate::cache::invalidate_key("undoc-api", "scenes-TEST-NO-SERVER").ok();
+    }
+
+    /// Tests that use the sign-in or the shortcut list in the process-wide
+    /// cache hold this. They start with neither cached.
+    pub(crate) async fn account_cache_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        static GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let guard = GUARD.lock().await;
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+        crate::cache::invalidate_key("undoc-api", "one-click-shortcuts").ok();
+        guard
+    }
+
+    fn verification_requests(requested: &std::sync::Mutex<Vec<String>>) -> usize {
+        requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("/verification"))
+            .count()
+    }
+
+    fn fixture_account() -> GoveeUndocumentedApi {
+        // A fresh address each time: the 2FA request window is per account.
+        GoveeUndocumentedApi::new(
+            format!("{}@example.com", Uuid::new_v4().simple()),
+            Uuid::new_v4().to_string(),
+        )
+    }
+
+    /// Only the sign-in at startup may have Govee email a code. The retry
+    /// and the lookups made while serving get the same answer from Govee
+    /// and send nothing.
+    #[tokio::test]
+    async fn only_the_startup_sign_in_requests_a_2fa_email() {
+        let _guard = account_cache_guard().await;
+        let (base, _replies, requested) = account_service(AccountReplies {
+            login: (200, SIGN_IN_NEEDS_2FA.to_string()),
+            devices: (500, "{}".to_string()),
+        });
+        let startup = fixture_account().with_api_base_for_test(base);
+        let background = startup.clone().without_verification_requests();
+
+        for _ in 0..3 {
+            let err = background
+                .login_account()
+                .await
+                .err()
+                .expect("Govee asks for 2FA");
+            assert_eq!(classify_2fa_login_error(&err), Some((454, false)));
+            let message = format!("{err:#}");
+            assert!(message.contains("No email was requested"), "{message}");
+            assert!(message.contains("govee_2fa_code"), "{message}");
+        }
+        assert_eq!(
+            verification_requests(&requested),
+            0,
+            "a background sign-in asks for no email"
+        );
+
+        let err = startup
+            .login_account()
+            .await
+            .err()
+            .expect("Govee asks for 2FA");
+        assert!(format!("{err:#}").contains("requested a code by email"));
+        assert_eq!(
+            verification_requests(&requested),
+            1,
+            "the sign-in at startup does"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_sign_in_does_not_run_the_email_request() {
+        let cache = fresh_cache();
+        let api = fixture_account().without_verification_requests();
+        let asked = AtomicUsize::new(0);
+        let err = api
+            .handle_2fa_status(&cache, 454, async {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .expect("454 is a 2FA condition");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(err.to_string().contains("No email was requested"));
+        // The clone kept for retries keeps the restriction.
+        assert!(!api.clone().request_verification_email);
+    }
+
+    /// Govee answers a wrong password with HTTP 200 and its own status in
+    /// the body. The reason names a rejected sign-in and what to check, not
+    /// an answer this version cannot use, and quotes nothing Govee sent.
+    #[tokio::test]
+    async fn a_sign_in_refused_in_the_body_is_reported_as_rejected() {
+        let (base, replies, requested) = account_service(AccountReplies {
+            login: (
+                200,
+                r#"{"status":400,"message":"BODY_SENTINEL for user@example.com"}"#.to_string(),
+            ),
+            devices: (500, "{}".to_string()),
+        });
+        let api = fixture_account()
+            .with_api_base_for_test(base)
+            .without_verification_requests();
+
+        let err = api
+            .login_account()
+            .await
+            .err()
+            .expect("Govee refuses the sign-in")
+            .context("signing in to the Govee account");
+        assert!(
+            format!("{err:#}").contains("login response"),
+            "the full error still reads as before: {err:#}"
+        );
+        let reason = govee_failure_reason(&err);
+        assert!(
+            reason.contains("rejected the account sign-in (status 400)"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Check the configured email and password"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("SENTINEL") && !reason.contains("example.com"),
+            "{reason}"
+        );
+
+        replies.lock().unwrap().login = (200, r#"{"status":429,"message":"fixture"}"#.to_string());
+        let err = api.login_account().await.err().expect("Govee throttles");
+        let reason = govee_failure_reason(&err);
+        assert!(
+            reason.contains("limiting sign-ins for this account (status 429)"),
+            "{reason}"
+        );
+        assert!(!reason.contains("password"), "{reason}");
+        assert_eq!(verification_requests(&requested), 0);
+    }
+
+    pub(crate) fn sign_in_requests(requested: &std::sync::Mutex<Vec<String>>) -> usize {
+        requested
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("/v2/login"))
+            .count()
+    }
+
+    /// After one refused sign-in: the client that got the answer, a clone of
+    /// it and the client `serve` keeps for retries all send nothing more,
+    /// even once Govee would accept the sign-in. A restart, which builds a
+    /// new client, signs in again.
+    async fn assert_refused_and_not_sent_again(
+        api: &GoveeUndocumentedApi,
+        base: &str,
+        replies: &std::sync::Mutex<AccountReplies>,
+        requested: &std::sync::Mutex<Vec<String>>,
+        expected_reason: &str,
+    ) {
+        assert_eq!(sign_in_requests(requested), 1, "the refused sign-in");
+        let reason = api.sign_in_refusal().expect("the refusal is remembered");
+        assert!(reason.contains(expected_reason), "{reason}");
+
+        replies.lock().unwrap().login = (200, sign_in_ok());
+        let kept_for_retries = api.clone().with_code(None).without_verification_requests();
+        for client in [api, &api.clone(), &kept_for_retries] {
+            let err = client
+                .login_account_cached()
+                .await
+                .err()
+                .expect("no sign-in is made");
+            assert!(
+                format!("{err:#}").contains("not sent again until the bridge is restarted"),
+                "{err:#}"
+            );
+            assert_eq!(govee_failure_reason(&err), reason);
+            assert!(err.is::<SignInNotRetried>(), "{err:#}");
+        }
+        assert_eq!(
+            sign_in_requests(requested),
+            1,
+            "nothing more reached the account service"
+        );
+
+        assert_eq!(api.take_refusal_notice().as_deref(), Some(reason.as_str()));
+        assert_eq!(
+            kept_for_retries.take_refusal_notice(),
+            None,
+            "the user is told once, whichever client asks"
+        );
+        assert!(kept_for_retries.sign_in_refusal().is_some());
+
+        // A restart: a new client, and the short record of a failed request
+        // has run out.
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+        let restarted = GoveeUndocumentedApi::new(api.email.clone(), api.password.clone())
+            .with_api_base_for_test(base);
+        restarted
+            .login_account_cached()
+            .await
+            .expect("after a restart the sign-in is sent again");
+        assert_eq!(sign_in_requests(requested), 2);
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+    }
+
+    /// A wrong email or password cannot clear by waiting. It is sent once.
+    #[tokio::test]
+    async fn a_wrong_password_is_not_sent_again() {
+        let _guard = account_cache_guard().await;
+        let (base, replies, requested) = account_service(AccountReplies {
+            login: (200, r#"{"status":400,"message":"fixture"}"#.to_string()),
+            devices: (500, "{}".to_string()),
+        });
+        let api = fixture_account()
+            .with_api_base_for_test(base.clone())
+            .without_verification_requests();
+
+        let err = api
+            .login_account_cached()
+            .await
+            .err()
+            .expect("Govee refuses the sign-in");
+        assert!(is_lasting_refusal(&err), "{err:#}");
+        assert_refused_and_not_sent_again(
+            &api,
+            &base,
+            &replies,
+            &requested,
+            "rejected the account sign-in (status 400)",
+        )
+        .await;
+        assert_eq!(verification_requests(&requested), 0);
+    }
+
+    /// After a refused sign-in the saved shortcuts are still served, however
+    /// old, and the saved copy is not touched.
+    #[tokio::test]
+    async fn a_refused_sign_in_leaves_the_saved_shortcuts_as_they_are() {
+        let _guard = account_cache_guard().await;
+        let (base, _replies, requested) = account_service(AccountReplies {
+            login: (200, r#"{"status":400,"message":"fixture"}"#.to_string()),
+            devices: (500, "{}".to_string()),
+        });
+        let api = fixture_account().with_api_base_for_test(base);
+        assert!(api.login_account_cached().await.is_err());
+        assert!(api.sign_in_refusal().is_some());
+
+        let cache = CACHE.load();
+        let seeded = seed_stale_one_clicks(&cache).await;
+        let saved = || {
+            let topic = cache.topic("undoc-api").unwrap();
+            topic.get("one-click-shortcuts").unwrap().unwrap().data
+        };
+        let before = saved();
+        let list = api.get_saved_one_click_shortcuts().await.unwrap();
+        assert_eq!(list.len(), seeded);
+        assert_eq!(saved(), before);
+        assert_eq!(sign_in_requests(&requested), 1);
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+        crate::cache::invalidate_key("undoc-api", "one-click-shortcuts").ok();
+    }
+
+    /// A 2FA code Govee asks for while the bridge is serving needs a restart
+    /// to be emailed. The sign-in is not repeated, and no email is requested.
+    #[tokio::test]
+    async fn a_required_2fa_code_is_not_asked_for_again() {
+        let _guard = account_cache_guard().await;
+        let (base, replies, requested) = account_service(AccountReplies {
+            login: (200, SIGN_IN_NEEDS_2FA.to_string()),
+            devices: (500, "{}".to_string()),
+        });
+        let api = fixture_account()
+            .with_api_base_for_test(base.clone())
+            .without_verification_requests();
+
+        let err = api
+            .login_account_cached()
+            .await
+            .err()
+            .expect("Govee asks for 2FA");
+        assert_eq!(classify_2fa_login_error(&err), Some((454, false)));
+        assert!(is_lasting_refusal(&err), "{err:#}");
+        assert_refused_and_not_sent_again(
+            &api,
+            &base,
+            &replies,
+            &requested,
+            "No email was requested",
+        )
+        .await;
+        assert_eq!(verification_requests(&requested), 0);
+    }
+
+    /// A configured 2FA code Govee did not accept, at the sign-in at startup
+    /// and with either of Govee's two answers. Neither that client nor the
+    /// one kept for retries signs in again, with or without the code.
+    #[tokio::test]
+    async fn a_rejected_2fa_code_is_not_sent_again() {
+        for status in [454, 455] {
+            let _guard = account_cache_guard().await;
+            let (base, replies, requested) = account_service(AccountReplies {
+                login: (200, format!(r#"{{"status":{status},"message":"fixture"}}"#)),
+                devices: (500, "{}".to_string()),
+            });
+            let startup = fixture_account()
+                .with_api_base_for_test(base.clone())
+                .with_code(Some("123456".to_string()));
+
+            let err = startup
+                .login_account_cached()
+                .await
+                .err()
+                .expect("Govee refuses the code");
+            assert_eq!(classify_2fa_login_error(&err), Some((status, true)));
+            assert!(is_lasting_refusal(&err), "{err:#}");
+            assert_refused_and_not_sent_again(
+                &startup,
+                &base,
+                &replies,
+                &requested,
+                "Govee rejected the configured 2FA code",
+            )
+            .await;
+            assert_eq!(
+                verification_requests(&requested),
+                0,
+                "a refused code requests no replacement email"
+            );
+        }
+    }
+
+    /// The account list refuses the token of a sign-in that worked: the next
+    /// attempt signs in again, and nobody is told to check the password.
+    #[tokio::test]
+    async fn a_token_the_account_list_refuses_is_not_used_again() {
+        let _guard = account_cache_guard().await;
+        for (status, body) in [(401, "{}"), (200, r#"{"status":401,"message":"fixture"}"#)] {
+            let (base, _replies, requested) = account_service(AccountReplies {
+                login: (200, sign_in_ok()),
+                devices: (status, body.to_string()),
+            });
+            let api = fixture_account().with_api_base_for_test(base);
+            for attempt in 1..=2 {
+                let account = api.login_account_cached().await.expect("the sign-in works");
+                let err = api.get_device_list(&account.token).await.err().unwrap();
+                assert_eq!(sign_in_requests(&requested), attempt, "{status} {body}");
+                assert_eq!(
+                    govee_failure_reason(&err),
+                    "Govee's account service refused the request (status 401)."
+                );
+                assert!(!is_lasting_refusal(&err));
+            }
+        }
+    }
+
+    /// Started again within seconds of a failed sign-in, the bridge does not
+    /// repeat it and names no cause it no longer knows.
+    #[tokio::test]
+    async fn a_sign_in_repeated_at_once_says_that_it_was_not_sent() {
+        let _guard = account_cache_guard().await;
+        let (base, _replies, requested) = account_service(AccountReplies {
+            login: (429, "{}".to_string()),
+            devices: (500, "{}".to_string()),
+        });
+        let api = fixture_account().with_api_base_for_test(base);
+        for expected in ["limiting sign-ins", "failed moments ago"] {
+            let err = api.login_account_cached().await.err().unwrap();
+            let reason = govee_failure_reason(&err);
+            assert!(reason.contains(expected), "{reason}");
+        }
+        assert_eq!(sign_in_requests(&requested), 1);
+        assert_eq!(api.sign_in_refusal(), None);
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+    }
+
+    /// The retry is for outages. Whatever may clear on its own is sent again
+    /// on the next attempt, is never remembered as a refusal, and the
+    /// sign-in works as soon as Govee answers it.
+    #[tokio::test]
+    async fn an_outage_is_still_retried() {
+        let _guard = account_cache_guard().await;
+        let (base, replies, requested) = account_service(AccountReplies {
+            login: (503, "{}".to_string()),
+            devices: (500, "{}".to_string()),
+        });
+        let api = fixture_account()
+            .with_api_base_for_test(base)
+            .without_verification_requests();
+
+        let answers = [
+            // Govee's service or something in front of it is failing.
+            (503, "{}"),
+            (502, "<html>Bad Gateway</html>"),
+            (200, r#"{"status":500,"message":"fixture"}"#),
+            (200, "<html>maintenance</html>"),
+            // Throttling ends on its own.
+            (429, "{}"),
+            (200, r#"{"status":429,"message":"fixture"}"#),
+            // An HTTP error status alone does not say who refused what: a
+            // proxy or a gateway answers this way too.
+            (401, "{}"),
+            (403, "<html>Forbidden</html>"),
+        ];
+        for (attempt, (status, body)) in answers.into_iter().enumerate() {
+            replies.lock().unwrap().login = (status, body.to_string());
+            // Ten minutes later: the short record of a failed request has
+            // run out.
+            crate::cache::invalidate_key("undoc-api", "account-info").ok();
+            let err = api
+                .login_account_cached()
+                .await
+                .err()
+                .expect("the sign-in fails");
+            assert!(!is_lasting_refusal(&err), "{status} {body}: {err:#}");
+            assert_eq!(api.sign_in_refusal(), None, "{status} {body}");
+            assert_eq!(
+                sign_in_requests(&requested),
+                attempt + 1,
+                "{status} {body}: every attempt reaches the account service"
+            );
+        }
+
+        // Nothing answers at all.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let nowhere = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let offline = fixture_account()
+            .with_api_base_for_test(nowhere)
+            .without_verification_requests();
+        for _ in 0..2 {
+            crate::cache::invalidate_key("undoc-api", "account-info").ok();
+            let err = offline
+                .login_account_cached()
+                .await
+                .err()
+                .expect("nobody is listening");
+            assert!(!is_lasting_refusal(&err), "{err:#}");
+            assert_eq!(
+                govee_failure_reason(&err),
+                "Govee's account service could not be reached."
+            );
+            assert_eq!(offline.sign_in_refusal(), None);
+        }
+
+        // Govee is back.
+        replies.lock().unwrap().login = (200, sign_in_ok());
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+        api.login_account_cached()
+            .await
+            .expect("the retry picks the account up");
+        assert_eq!(api.take_refusal_notice(), None);
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+    }
+
+    /// Govee adds fields to the account's device list from time to time.
+    /// They are ignored in every build.
+    #[test]
+    fn the_account_device_list_accepts_fields_govee_adds() {
+        let mut list: serde_json::Value =
+            serde_json::from_str(include_str!("../test-data/undoc-device-list.json")).unwrap();
+        list["fixtureAddedField"] = json!(1);
+        list["groups"][0]["fixtureAddedField"] = json!(1);
+        let entry = &mut list["devices"][0];
+        entry["fixtureAddedField"] = json!(1);
+        entry["deviceExt"]["fixtureAddedField"] = json!("x");
+        for embedded in ["deviceSettings", "extResources", "lastDeviceData"] {
+            let mut inner: serde_json::Value =
+                serde_json::from_str(entry["deviceExt"][embedded].as_str().unwrap()).unwrap();
+            inner["fixtureAddedField"] = json!(true);
+            entry["deviceExt"][embedded] = json!(inner.to_string());
+        }
+        let parsed: DevicesResponse =
+            from_json(list.to_string()).expect("added fields do not fail the list");
+        assert!(!parsed.devices.is_empty());
+    }
+
+    #[test]
+    fn the_reason_for_a_failed_sign_in_is_safe_to_log() {
+        let two_factor: anyhow::Error = build_2fa_no_request_error().into();
+        assert!(govee_failure_reason(&two_factor).contains("No email was requested"));
+
+        let url = reqwest::Url::parse("https://app2.govee.com/login?token=QUERY_SENTINEL").unwrap();
+        for (status, expected) in [
+            (401, "rejected the account sign-in (HTTP 401)"),
+            (503, "account service is failing (HTTP 503)"),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let body = br#"{"message":"no account for user@example.com BODY_SENTINEL"}"#;
+            let message = login_http_failure_message_with_policy(&url, status, body, true);
+            assert!(
+                message.contains("BODY_SENTINEL"),
+                "the fixture is not vacuous"
+            );
+            let err = classify_login_http_error(status.as_u16(), message)
+                .context("signing in to the Govee account");
+            let reason = govee_failure_reason(&err);
+            assert!(reason.contains(expected), "{reason}");
+            for secret in ["BODY_SENTINEL", "QUERY_SENTINEL", "example.com"] {
+                assert!(!reason.contains(secret), "{reason}");
+            }
+        }
+
+        let other = anyhow::anyhow!("parsing BODY_SENTINEL for user@example.com");
+        let reason = govee_failure_reason(&other);
+        assert!(!reason.contains("SENTINEL") && !reason.contains("example.com"));
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2290,7 +3155,8 @@ mod test {
 
     #[test]
     fn one_click_request_uses_the_account_token() {
-        let api = GoveeUndocumentedApi::new("a@b.com", "pw");
+        let api = GoveeUndocumentedApi::new("a@b.com", Uuid::new_v4().to_string())
+            .with_api_base_for_test(SERVER);
         let request = api
             .build_one_click_request(&reqwest::Client::new(), "account-token")
             .expect("build request");
@@ -2317,6 +3183,7 @@ mod test {
 
     #[tokio::test]
     async fn invalidate_account_login_removes_the_cached_login() {
+        let _guard = account_cache_guard().await;
         let options = || CacheGetOptions {
             topic: "undoc-api",
             key: "account-info",
@@ -2634,7 +3501,8 @@ mod test {
 
     #[test]
     fn verification_request_has_expected_endpoint_client_id_and_body() {
-        let api = GoveeUndocumentedApi::new("a@b.com", "pw");
+        let api = GoveeUndocumentedApi::new("a@b.com", Uuid::new_v4().to_string())
+            .with_api_base_for_test(SERVER);
         let request = api
             .build_2fa_request(&reqwest::Client::new())
             .build()
@@ -3724,10 +4592,10 @@ mod test {
         let mut value = json!({
             "devices": [{
                 "sku": "H7180",
-                "device": "47:13:CF:00:00:00:00:25",
+                "device": "AA:BB:AA:BB:CC:DD:00:1A",
                 "deviceExt": {
                     "deviceSettings":
-                        "{\"wifiName\":\"HomeNet\",\"address\":\"CF:00:00:00:00:25\",\
+                        "{\"wifiName\":\"HomeNet\",\"address\":\"AA:BB:CC:DD:00:1A\",\
                          \"wifiMac\":\"AA:BB:CC:DD:EE:FF\",\"cookMode\":3,\
                          \"wifiSoftVersion\":\"2.05.08\"}"
                 }
@@ -3765,13 +4633,13 @@ mod test {
             "devices": [
                 {
                     "sku": "H7180",
-                    "device": "47:13:CF:00:00:00:00:25",
+                    "device": "AA:BB:AA:BB:CC:DD:00:1A",
                     "deviceName": "Rice Cooker",
                     "groupId": 1001,
                     "deviceExt": {
                         "deviceSettings":
-                            "{\"device\":\"47:13:CF:00:00:00:00:25\",\
-                             \"bleName\":\"Govee_H7180_0025\",\"cookMode\":3}"
+                            "{\"device\":\"AA:BB:AA:BB:CC:DD:00:1A\",\
+                             \"bleName\":\"Govee_H7180_001A\",\"cookMode\":3}"
                     }
                 },
                 {
@@ -3800,13 +4668,13 @@ mod test {
 
         let dumped = serde_json::to_string(&value).unwrap();
         for leaked in [
-            "47:13:CF:00:00:00:00:25",
+            "AA:BB:AA:BB:CC:DD:00:1A",
             "AA:BB:CC:DD:EE:FF:00:11",
             "aa:bb:cc:dd:ee:ff:00:11",
-            "Govee_H7180_0025",
+            "Govee_H7180_001A",
             "Govee_H6072_0011",
             "Govee_H6058_163C",
-            "0025",
+            "001A",
             "0011",
             "163C",
         ] {
@@ -3867,7 +4735,7 @@ mod test {
                 {
                     "sku": "H7180",
                     "deviceId": 10000001,
-                    "device": "47:13:CF:00:00:00:00:25",
+                    "device": "AA:BB:AA:BB:CC:DD:00:1A",
                     "deviceExt": {
                         "deviceSettings": "{\"deviceId\":10000001,\"cookMode\":3}"
                     }

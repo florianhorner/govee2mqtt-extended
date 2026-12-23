@@ -16,17 +16,29 @@ use tokio::time::timeout;
 #[derive(Clone)]
 pub struct IotClient {
     client: mosquitto_rs::Client,
+    /// Tells this connection from a later one, so that ending it cannot
+    /// retire its successor.
+    session: u64,
 }
+
+static NEXT_IOT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(test)]
 impl IotClient {
     /// An IoT client over a broker the test controls.
     pub(crate) fn from_client(client: mosquitto_rs::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            session: NEXT_IOT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
     }
 }
 
 impl IotClient {
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
     pub fn is_device_compatible(&self, device: &DeviceEntry) -> bool {
         device.device_ext.device_settings.topic.is_some()
     }
@@ -252,14 +264,18 @@ pub async fn start_iot_client(
     state: StateHandle,
     acct: Option<LoginAccountResponse>,
 ) -> anyhow::Result<()> {
+    // One connection at a time: a second one would receive every update
+    // twice and send every command alongside the first.
+    anyhow::ensure!(
+        state.get_iot_client().await.is_none(),
+        "the IoT connection is already running"
+    );
     let client = args.api_client()?;
     let acct = match acct {
         Some(a) => a,
         None => client.login_account_cached().await?,
     };
-    log::trace!("{acct:#?}");
     let res = client.get_iot_key(&acct.token).await?;
-    log::trace!("{res:#?}");
 
     let key_bytes = data_encoding::BASE64.decode(res.p12.as_bytes())?;
 
@@ -297,29 +313,70 @@ pub async fn start_iot_client(
         )
         .context("configure_tls")?;
     log::trace!("Connecting to IoT {} port 8883", res.endpoint);
-    let status = timeout(
-        Duration::from_secs(60),
-        client.connect(&res.endpoint, 8883, Duration::from_secs(120), None),
-    )
-    .await
-    .with_context(|| format!("timeout connecting to IoT {}:8883 in AWS", res.endpoint))?
-    .with_context(|| format!("failed to connect to IoT {}:8883 in AWS", res.endpoint))?;
+    let status = connect_within(Duration::from_secs(60), &client, &res.endpoint, 8883)
+        .await
+        .with_context(|| format!("connecting to IoT {}:8883 in AWS", res.endpoint))?;
     log::info!("Connected to IoT: {}:8883 {status}", res.endpoint);
 
-    let subscriptions = client.subscriber().expect("first and only");
+    install_iot_session(state, client, acct).await
+}
 
-    state
-        .set_iot_client(IotClient {
+/// Connect, or give up after `limit`.
+///
+/// The library opens the TCP connection with a blocking call, which no
+/// timeout can interrupt: behind a firewall that drops packets it takes
+/// minutes. It therefore runs on a thread of its own: the start waits for no
+/// longer than `limit`, and the rest of a running bridge does not wait at
+/// all. The same limit applies on that thread, so an attempt given up here
+/// cannot connect unnoticed later.
+async fn connect_within(
+    limit: Duration,
+    client: &mosquitto_rs::Client,
+    host: &str,
+    port: i32,
+) -> anyhow::Result<mosquitto_rs::ConnectionStatus> {
+    let (client, host) = (client.clone(), host.to_string());
+    let runtime = tokio::runtime::Handle::current();
+    let (done, connected) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("iot-connect".to_string())
+        .spawn(move || {
+            let connect = client.connect(&host, port, Duration::from_secs(120), None);
+            let _ = done.send(runtime.block_on(async { timeout(limit, connect).await }));
+        })?;
+    Ok(timeout(limit, connected).await.context("timeout")????)
+}
+
+/// Make a connected client the bridge's IoT connection and run its
+/// subscriber. The same step for a start at startup and a later one.
+///
+/// A connection says nothing about whether Govee granted the subscription
+/// or a device acted: the library does not report the grant.
+pub(crate) async fn install_iot_session(
+    state: StateHandle,
+    client: mosquitto_rs::Client,
+    acct: LoginAccountResponse,
+) -> anyhow::Result<()> {
+    let subscriptions = client
+        .subscriber()
+        .context("the IoT client's subscriber is already taken")?;
+    let session = NEXT_IOT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let installed = state
+        .install_iot_client(IotClient {
             client: client.clone(),
+            session,
         })
         .await;
+    anyhow::ensure!(installed, "the IoT connection is already running");
 
     tokio::spawn(async move {
-        if let Err(err) = run_iot_subscriber(subscriptions, state, client, acct).await {
+        if let Err(err) = run_iot_subscriber(subscriptions, state.clone(), client, acct).await {
             log::error!("IoT loop failed: {err:#}");
         }
+        // The connection is finished. Retire this one only, so the next
+        // account pass starts a new one instead of running beside it.
+        state.retire_iot_client(session).await;
         log::info!("IoT loop terminated");
-        Ok::<(), anyhow::Error>(())
     });
 
     Ok(())
@@ -569,8 +626,414 @@ async fn run_iot_subscriber(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
+
+    /// A message as the loopback broker saw it published.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct Published {
+        pub topic: String,
+        pub payload: Vec<u8>,
+        pub retained: bool,
+    }
+
+    type Subscribers = std::sync::Arc<std::sync::Mutex<Vec<(Vec<String>, std::net::TcpStream)>>>;
+
+    /// A loopback MQTT 3.1.1 broker, just enough for the bridge's clients:
+    /// CONNECT, SUBSCRIBE, PUBLISH at QoS 0 and PING. It delivers a message
+    /// to the connections whose filter matches (exact, or a trailing `#`)
+    /// and keeps a log of everything published. Nothing leaves the host.
+    pub(crate) struct LoopbackBroker {
+        pub port: u16,
+        log: std::sync::Arc<std::sync::Mutex<Vec<Published>>>,
+    }
+
+    fn filter_matches(filter: &str, topic: &str) -> bool {
+        match filter.strip_suffix('#') {
+            Some(prefix) => topic.starts_with(prefix),
+            None => filter == topic,
+        }
+    }
+
+    fn read_packet(stream: &mut std::net::TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte)?;
+        let header = byte[0];
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            stream.read_exact(&mut byte)?;
+            length |= ((byte[0] & 0x7f) as usize) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body)?;
+        Ok((header, body))
+    }
+
+    fn publish_packet(topic: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = (topic.len() as u16).to_be_bytes().to_vec();
+        body.extend_from_slice(topic.as_bytes());
+        body.extend_from_slice(payload);
+        let mut packet = vec![0x30];
+        let mut length = body.len();
+        loop {
+            let digit = (length % 128) as u8;
+            length /= 128;
+            packet.push(if length > 0 { digit | 0x80 } else { digit });
+            if length == 0 {
+                break;
+            }
+        }
+        packet.extend(body);
+        packet
+    }
+
+    fn serve_connection(
+        mut stream: std::net::TcpStream,
+        subscribers: Subscribers,
+        log: std::sync::Arc<std::sync::Mutex<Vec<Published>>>,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        let slot = {
+            let mut subscribers = subscribers.lock().unwrap();
+            subscribers.push((vec![], stream.try_clone()?));
+            subscribers.len() - 1
+        };
+        loop {
+            let (header, body) = read_packet(&mut stream)?;
+            match header >> 4 {
+                1 => stream.write_all(&[0x20, 0x02, 0x00, 0x00])?,
+                3 => {
+                    let topic_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let topic = String::from_utf8_lossy(&body[2..2 + topic_len]).to_string();
+                    let qos = (header >> 1) & 0x03;
+                    let payload_at = 2 + topic_len + if qos > 0 { 2 } else { 0 };
+                    let payload = body[payload_at..].to_vec();
+                    if qos > 0 {
+                        stream.write_all(&[
+                            0x40,
+                            0x02,
+                            body[2 + topic_len],
+                            body[3 + topic_len],
+                        ])?;
+                    }
+                    log.lock().unwrap().push(Published {
+                        topic: topic.clone(),
+                        payload: payload.clone(),
+                        retained: header & 0x01 == 1,
+                    });
+                    let packet = publish_packet(&topic, &payload);
+                    for (filters, peer) in subscribers.lock().unwrap().iter_mut() {
+                        if filters.iter().any(|filter| filter_matches(filter, &topic)) {
+                            let _ = peer.write_all(&packet);
+                        }
+                    }
+                }
+                8 => {
+                    let mut filters = vec![];
+                    let mut at = 2;
+                    while at < body.len() {
+                        let len = u16::from_be_bytes([body[at], body[at + 1]]) as usize;
+                        filters
+                            .push(String::from_utf8_lossy(&body[at + 2..at + 2 + len]).to_string());
+                        at += 2 + len + 1;
+                    }
+                    let mut ack = vec![0x90, 2 + filters.len() as u8, body[0], body[1]];
+                    ack.extend(std::iter::repeat_n(0u8, filters.len()));
+                    subscribers.lock().unwrap()[slot].0.extend(filters);
+                    stream.write_all(&ack)?;
+                }
+                10 => stream.write_all(&[0xb0, 0x02, body[0], body[1]])?,
+                12 => stream.write_all(&[0xd0, 0x00])?,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    impl LoopbackBroker {
+        pub(crate) fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind broker");
+            let port = listener.local_addr().unwrap().port();
+            let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+            let subscribers: Subscribers = Default::default();
+            let served = log.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (subscribers, log) = (subscribers.clone(), served.clone());
+                    std::thread::spawn(move || {
+                        let _ = serve_connection(stream, subscribers, log);
+                    });
+                }
+            });
+            Self { port, log }
+        }
+
+        pub(crate) fn published(&self) -> Vec<Published> {
+            self.log.lock().unwrap().clone()
+        }
+
+        /// A client connected to this broker and subscribed to `filters`.
+        pub(crate) async fn client(
+            &self,
+            filters: &[&str],
+        ) -> (mosquitto_rs::Client, Receiver<Event>) {
+            let client = mosquitto_rs::Client::with_auto_id().unwrap();
+            client
+                .connect("127.0.0.1", self.port.into(), Duration::from_secs(60), None)
+                .await
+                .expect("connect to the loopback broker");
+            let events = client.subscriber().unwrap();
+            for filter in filters {
+                client.subscribe(filter, QoS::AtMostOnce).await.unwrap();
+            }
+            (client, events)
+        }
+    }
+
+    /// A server that never completes the connection, like a firewall that drops
+    /// packets: the attempt ends at its limit, and the bridge goes on
+    /// meanwhile.
+    #[tokio::test]
+    async fn an_iot_server_that_never_answers_does_not_hold_up_the_bridge() {
+        // The queue of this listener is full, so Linux drops further
+        // connection requests.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let queued: Vec<_> = (0..4)
+            .map(|_| {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                tokio::spawn(socket.connect(addr))
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let client = mosquitto_rs::Client::with_auto_id().unwrap();
+        let started = std::time::Instant::now();
+        let mut ticks = 0;
+        let connect = connect_within(
+            Duration::from_millis(600),
+            &client,
+            "127.0.0.1",
+            addr.port().into(),
+        );
+        tokio::pin!(connect);
+        let result = loop {
+            tokio::select! {
+                result = &mut connect => break result,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => ticks += 1,
+            }
+        };
+        assert!(result.is_err());
+        assert!(ticks > 3, "other work went on: {ticks}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        queued.iter().for_each(|task| task.abort());
+    }
+
+    /// Wait until `check` holds, for at most five seconds.
+    pub(crate) async fn eventually<F: FnMut() -> bool>(what: &str, mut check: F) {
+        for _ in 0..250 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    fn account(topic: &str) -> LoginAccountResponse {
+        serde_json::from_value(serde_json::json!({
+            "A": "fixture", "B": "fixture", "accountId": 1, "client": "fixture",
+            "isSavvyUser": false, "token": "fixture-token", "tokenExpireCycle": 3600,
+            "topic": topic,
+        }))
+        .unwrap()
+    }
+
+    /// An account-only device as the account list gives it: no LAN route,
+    /// no Platform entry, and an IoT topic of its own.
+    async fn cloud_only_device(state: &StateHandle, id: &str, device_topic: &str) -> Device {
+        let list: crate::undoc_api::DevicesResponse =
+            from_json(include_str!("../../test-data/undoc-device-list.json")).unwrap();
+        let mut entry = list
+            .devices
+            .into_iter()
+            .find(|entry| entry.sku == "H6072")
+            .unwrap();
+        entry.device = id.to_string();
+        let mut settings = serde_json::Map::new();
+        settings.insert("wifiName".into(), "fixture".into());
+        settings.insert("topic".into(), device_topic.into());
+        entry.device_ext.device_settings =
+            serde_json::from_value(serde_json::Value::Object(settings)).unwrap();
+        let mut device = state.device_mut("H6072", id).await;
+        device.set_undoc_device_info(entry, Some("Fixture room"));
+        device.clone()
+    }
+
+    /// The IoT connection started late, the way the account retry starts
+    /// it: a command for a device known only from the account reaches that
+    /// device's topic and no other, and what the device then reports is
+    /// taken as its state. The broker is a loopback stand-in; this shows
+    /// the bridge's routing, not that Govee grants a subscription or that
+    /// a real device acts.
+    #[tokio::test]
+    async fn a_late_iot_session_carries_a_command_to_one_device_and_its_report_back() {
+        const ID: &str = "AA:BB:CC:DD:EE:FF:22:33";
+        const DEVICE_TOPIC: &str = "GD/fixture-device";
+        const ACCOUNT_TOPIC: &str = "GA/fixture-account";
+        let broker = LoopbackBroker::start();
+        let state: StateHandle = std::sync::Arc::new(crate::service::state::State::new());
+        let device = cloud_only_device(&state, ID, DEVICE_TOPIC).await;
+        assert!(device.iot_api_supported());
+        assert!(device.lan_device.is_none() && device.http_device_info.is_none());
+
+        // Before the connection exists, the command has no route.
+        assert!(state.device_power_on(&device, true).await.is_err());
+        assert!(broker.published().is_empty());
+
+        let (fake_device, at_device) = broker.client(&[DEVICE_TOPIC]).await;
+        let (_bystander, at_bystander) = broker.client(&["GD/another-device"]).await;
+        let (bridge, _) = {
+            let client = mosquitto_rs::Client::with_auto_id().unwrap();
+            client
+                .connect(
+                    "127.0.0.1",
+                    broker.port.into(),
+                    Duration::from_secs(60),
+                    None,
+                )
+                .await
+                .unwrap();
+            (client, ())
+        };
+        install_iot_session(state.clone(), bridge, account(ACCOUNT_TOPIC))
+            .await
+            .unwrap();
+        assert!(state.get_iot_client().await.is_some());
+
+        let started = Utc::now();
+        state.device_power_on(&device, true).await.unwrap();
+        let command = loop {
+            match timeout(Duration::from_secs(5), at_device.recv()).await {
+                Ok(Ok(Event::Message(message))) => break message,
+                Ok(Ok(_)) => continue,
+                other => panic!("the device received no command: {other:?}"),
+            }
+        };
+        assert_eq!(command.topic, DEVICE_TOPIC);
+        let sent: serde_json::Value = serde_json::from_slice(&command.payload).unwrap();
+        assert_eq!(sent["msg"]["cmd"], "turn");
+        assert_eq!(sent["msg"]["data"]["val"], 1);
+        let commands: Vec<_> = broker
+            .published()
+            .into_iter()
+            .filter(|message| message.topic.starts_with("GD/"))
+            .collect();
+        assert_eq!(commands.len(), 1, "one command, to one topic: {commands:?}");
+        while let Ok(event) = at_bystander.try_recv() {
+            assert!(
+                !matches!(event, Event::Message(_)),
+                "no other device hears the command"
+            );
+        }
+
+        // The device answers on the account topic, as Govee's devices do.
+        // The bridge subscribed to it when the connection came up.
+        let report = serde_json::json!({
+            "sku": "H6072", "device": ID, "cmd": "status",
+            "state": {"onOff": 1, "brightness": 42},
+        })
+        .to_string();
+        let mut observed = None;
+        for _ in 0..250 {
+            fake_device
+                .publish(ACCOUNT_TOPIC, report.as_bytes(), QoS::AtMostOnce, false)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            observed = state
+                .device_by_id(ID)
+                .await
+                .unwrap()
+                .device_state()
+                .filter(|state| state.brightness == 42);
+            if observed.is_some() {
+                break;
+            }
+        }
+        let observed = observed.expect("the device's report becomes its state");
+        assert!(observed.on);
+        assert_eq!(observed.source, "AWS IoT API");
+        assert!(observed.updated >= started, "the observation is fresh");
+    }
+
+    #[tokio::test]
+    async fn one_iot_session_at_a_time_and_a_finished_one_retires_only_itself() {
+        let state: StateHandle = std::sync::Arc::new(crate::service::state::State::new());
+        let first = mosquitto_rs::Client::with_auto_id().unwrap();
+        install_iot_session(state.clone(), first, account("GA/fixture-account"))
+            .await
+            .unwrap();
+        let session = state.get_iot_client().await.unwrap().session();
+
+        let second = mosquitto_rs::Client::with_auto_id().unwrap();
+        assert!(
+            install_iot_session(state.clone(), second, account("GA/fixture-account"))
+                .await
+                .is_err(),
+            "no second connection beside a running one"
+        );
+        assert_eq!(state.get_iot_client().await.unwrap().session(), session);
+
+        // Another session ending does not retire this one.
+        state.retire_iot_client(session + 1).await;
+        assert!(state.get_iot_client().await.is_some());
+        state.retire_iot_client(session).await;
+        assert!(state.get_iot_client().await.is_none());
+
+        // With the finished one retired, the next start is admitted.
+        let third = mosquitto_rs::Client::with_auto_id().unwrap();
+        install_iot_session(state.clone(), third, account("GA/fixture-account"))
+            .await
+            .unwrap();
+        assert_ne!(state.get_iot_client().await.unwrap().session(), session);
+    }
+
+    /// A subscription the broker cannot be asked for ends the session, and
+    /// the ended session leaves no connection behind for a retry to run
+    /// beside.
+    #[tokio::test]
+    async fn a_session_whose_subscriber_ends_is_retired() {
+        let broker = LoopbackBroker::start();
+        let state: StateHandle = std::sync::Arc::new(crate::service::state::State::new());
+        let client = mosquitto_rs::Client::with_auto_id().unwrap();
+        client
+            .connect(
+                "127.0.0.1",
+                broker.port.into(),
+                Duration::from_secs(60),
+                None,
+            )
+            .await
+            .unwrap();
+        // An account topic no broker accepts: a wildcard in the middle.
+        install_iot_session(state.clone(), client, account("GA/#/invalid"))
+            .await
+            .unwrap();
+        for _ in 0..250 {
+            if state.get_iot_client().await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the failed session was not retired");
+    }
 
     #[tokio::test]
     async fn publication_eligibility_matches_local_topic_rejections() {

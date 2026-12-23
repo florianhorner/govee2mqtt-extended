@@ -203,6 +203,7 @@ impl DiscoveryRegistry {
         announced: &mut bool,
     ) -> anyhow::Result<()> {
         let remove_missing = entities.is_complete();
+        let reset_omissions = entities.inventory_degraded;
         let prefix = state.get_hass_disco_prefix().await;
         let mut grouped = BTreeMap::<String, Vec<_>>::new();
         if let Some(device) = empty_device {
@@ -237,10 +238,13 @@ impl DiscoveryRegistry {
                 .iter()
                 .map(|(_, config, _)| config.topic(&prefix))
                 .collect();
-            // A topic listed again is no longer pending removal. Cleared
-            // before publishing, so a failed publish cannot keep the mark.
+            // A topic listed again is no longer pending removal. A control this
+            // version cannot read hides what the device really lists, so then no
+            // omission noted before may be confirmed by the first readable list
+            // after it. Cleared before publishing, so a failed publish cannot
+            // keep the mark.
             if let Some(pending) = self.missing_since.lock().await.get_mut(&device_id) {
-                pending.retain(|topic, _| !desired.contains(topic));
+                pending.retain(|topic, _| !reset_omissions && !desired.contains(topic));
             }
             if force {
                 // A forced registration re-announces everything. Until each
@@ -346,9 +350,18 @@ pub async fn publish_entity_config<T: Serialize>(
 pub struct EntityList {
     entities: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
     /// Entities whose state is published but whose discovery config is not
-    /// refreshed this pass, because it was built from a failed lookup.
+    /// refreshed this pass, because it was built from a failed lookup or
+    /// without a control this version cannot read.
     state_only: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
+    /// Entities built without a control Govee listed in a form this version
+    /// cannot read. Their config would be a guess, so none is published;
+    /// they still report state and still take the commands they can serve.
+    held: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
     incomplete: bool,
+    /// The device has a control this version cannot read. Nothing of the
+    /// device is removed, but unlike `incomplete` this says nothing about
+    /// the controls that were read: commands are still checked against them.
+    inventory_degraded: bool,
     /// Fetch time of the Govee device list this list was built from. `None`
     /// for lists that do not come from one, which remove at once.
     device_list_refresh: Option<u64>,
@@ -383,14 +396,43 @@ impl EntityList {
         self.incomplete = true;
     }
 
+    /// An entity built without a control this version cannot read, but which
+    /// the bridge would also announce if Govee had not listed the device at
+    /// all. It is announced where Home Assistant may lack it, as with
+    /// `add_state_only`, and never replaces a fuller config sent before.
+    pub fn add_reduced<E: EntityInstance + Send + Sync + 'static>(&mut self, e: E) {
+        self.state_only.push(Arc::new(e));
+        self.inventory_degraded = true;
+    }
+
+    /// Keep this entity's state and commands but publish no config for it,
+    /// because a control it is built from could not be read.
+    pub fn add_held<E: EntityInstance + Send + Sync + 'static>(&mut self, e: E) {
+        self.held.push(Arc::new(e));
+        self.inventory_degraded = true;
+    }
+
+    /// Record that the device lists a control this version cannot read, so
+    /// nothing published for it is removed.
+    pub fn mark_inventory_degraded(&mut self) {
+        self.inventory_degraded = true;
+    }
+
+    #[cfg(test)]
+    pub fn held_len(&self) -> usize {
+        self.held.len()
+    }
+
     /// Append another list's entities. Used to merge a device's entities in
     /// only after that device's enumeration has fully succeeded, so a
     /// failure partway through doesn't leave a partial set behind.
     #[cfg(test)]
     pub fn extend(&mut self, other: EntityList) {
         self.incomplete |= other.incomplete;
+        self.inventory_degraded |= other.inventory_degraded;
         self.entities.extend(other.entities);
         self.state_only.extend(other.state_only);
+        self.held.extend(other.held);
     }
 
     pub fn len(&self) -> usize {
@@ -408,7 +450,15 @@ impl EntityList {
         self.incomplete = true;
     }
 
+    /// Whether a topic missing from this list may be removed.
     pub fn is_complete(&self) -> bool {
+        !self.incomplete && !self.inventory_degraded
+    }
+
+    /// Whether this list names every command the device can be shown to
+    /// take. A control that could not be read does not make it incomplete:
+    /// that control gives no authority to pass its commands on.
+    pub fn lists_every_readable_command(&self) -> bool {
         !self.incomplete
     }
 
@@ -422,7 +472,12 @@ impl EntityList {
 
     pub fn command_topics(&self) -> anyhow::Result<HashSet<String>> {
         let mut topics = HashSet::new();
-        for entity in self.entities.iter().chain(&self.state_only) {
+        for entity in self
+            .entities
+            .iter()
+            .chain(&self.state_only)
+            .chain(&self.held)
+        {
             let config = entity.discovery_config()?;
             topics.extend(config.command_topics().map(str::to_string));
         }
@@ -430,7 +485,12 @@ impl EntityList {
     }
 
     pub async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
-        for e in self.entities.iter().chain(&self.state_only) {
+        for e in self
+            .entities
+            .iter()
+            .chain(&self.state_only)
+            .chain(&self.held)
+        {
             e.notify_state(client)
                 .await
                 .context("EntityList::notify_state")?;
@@ -529,6 +589,269 @@ mod test {
             }));
         }
         result
+    }
+
+    fn held(mut list: EntityList, id: &str, payload: Value) -> EntityList {
+        list.add_held(ConfigEntity(DiscoveryConfig {
+            integration: "fan",
+            unique_id: id.to_string(),
+            device_id: "gv2mqtt-fixture".to_string(),
+            payload,
+        }));
+        list
+    }
+
+    /// A device with a control that cannot be read keeps everything it has
+    /// published, however often the unreadable list comes back, and the
+    /// entity built from that control gets no guessed config in its place.
+    #[tokio::test]
+    async fn repeated_lists_with_an_unreadable_control_remove_and_guess_nothing() {
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let state = state().await;
+        let full = entities(&[
+            ("light", json!({"effects": ["a", "b"]})),
+            ("toggle", json!({"b": 2})),
+            ("switch", json!({"c": 3})),
+        ]);
+        registry
+            .refresh(&at(full, 1), &state, &recorder, false, None)
+            .await
+            .unwrap();
+        assert_eq!(recorder.events.lock().await.len(), 3);
+
+        // The toggle is now unreadable and the light depends on it. Two
+        // fresh lists and a Home Assistant restart in between.
+        let degraded = || {
+            held(
+                entities(&[("switch", json!({"c": 3}))]),
+                "light",
+                json!({"effects": []}),
+            )
+        };
+        assert!(!degraded().is_complete());
+        for (refresh, force) in [(2, false), (3, false), (3, true), (4, false)] {
+            registry
+                .refresh(&at(degraded(), refresh), &state, &recorder, force, None)
+                .await
+                .unwrap();
+        }
+        let events = recorder.events.lock().await;
+        assert!(
+            events.iter().all(|(_, payload, _)| !payload.is_null()),
+            "nothing is removed: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|(_, payload, _)| payload != &json!({"effects": []})),
+            "the light is not republished without the control it is built from"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |(topic, _, registration)| topic.ends_with("/switch/config") && *registration
+                )
+                .count(),
+            1,
+            "the readable control is announced again when Home Assistant restarts"
+        );
+        assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
+    }
+
+    /// The light configs Home Assistant gets for one device described as each
+    /// of `infos` in turn, then once more when Home Assistant itself restarts.
+    async fn light_configs(
+        infos: &[Option<&crate::platform_api::HttpDeviceInfo>],
+        lan: bool,
+    ) -> Vec<Value> {
+        const ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+        const SKU: &str = "H9999";
+        let state = state().await;
+        let registry = DiscoveryRegistry::default();
+        let recorder = Recorder::default();
+        let passes = infos.iter().map(|info| (*info, false));
+        let restart = (*infos.last().unwrap(), true);
+        for (info, force) in passes.chain([restart]) {
+            let device = {
+                let mut device = state.device_mut(SKU, ID).await;
+                device.set_scene_catalog(crate::service::state::SceneCatalogCache {
+                    platform_signature: None,
+                    categories: vec![crate::service::state::SceneCatalogCategory {
+                        name: "All".to_string(),
+                        scenes: vec![crate::service::state::SceneCatalogEntry {
+                            name: "Aurora".to_string(),
+                            icon_urls: vec![],
+                            hint: None,
+                        }],
+                    }],
+                });
+                if lan {
+                    device.set_lan_device(
+                        serde_json::from_value(json!({
+                            "device": ID, "sku": SKU, "bleVersionHard": "", "bleVersionSoft": "",
+                            "wifiVersionHard": "", "wifiVersionSoft": "",
+                        }))
+                        .unwrap(),
+                    );
+                }
+                device.http_device_info = info.cloned();
+                device.clone()
+            };
+            let mut entities = EntityList::new();
+            crate::hass_mqtt::enumerator::enumerate_entities_for_device(
+                &device,
+                &state,
+                &mut entities,
+            )
+            .await
+            .unwrap();
+            registry
+                .refresh(&entities, &state, &recorder, force, None)
+                .await
+                .unwrap();
+        }
+        let events = recorder.events.lock().await;
+        events
+            .iter()
+            .filter(|(topic, _, _)| topic.starts_with("homeassistant/light/"))
+            .map(|(_, payload, _)| payload.clone())
+            .collect()
+    }
+
+    /// One control that shapes a light cannot be read. Compared with a version
+    /// that drops the whole entry, Home Assistant gets no less: the earlier
+    /// description if there is one, or else what the LAN alone tells.
+    #[tokio::test]
+    async fn a_light_with_an_unreadable_control_is_announced_as_before() {
+        let (_, marked) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+        let mut full = marked;
+        full.capabilities.pop();
+        for instance in ["brightness", "colorRgb", "lightScene", "musicMode"] {
+            let mut odd = full.clone();
+            let cap = odd
+                .capabilities
+                .iter_mut()
+                .find(|cap| cap.instance == instance)
+                .unwrap();
+            *cap = crate::platform_api::DeviceCapability::unreadable(Some(&cap.kind.clone()));
+
+            // a) An earlier description stands in: the full light, also when
+            // Home Assistant restarts.
+            let mut stood_in = odd.clone();
+            stood_in.stand_in_from(&full);
+            for lan in [false, true] {
+                let dropped = light_configs(&[Some(&full)], lan).await;
+                assert_eq!(dropped.len(), 2);
+                assert_eq!(dropped[0]["brightness"], true);
+                assert_eq!(dropped[0]["effect_list"], json!(["Aurora"]));
+                assert_eq!(
+                    light_configs(&[Some(&stood_in)], lan).await,
+                    dropped,
+                    "{instance}, lan={lan}"
+                );
+            }
+
+            // b) No earlier description, but the light answers on the LAN.
+            let dropped = light_configs(&[None], true).await;
+            let mut announced = light_configs(&[Some(&odd)], true).await;
+            assert_eq!(announced[0]["device"]["name"], "Fixture backlight");
+            for payload in &mut announced {
+                payload["device"]["name"] = dropped[0]["device"]["name"].clone();
+            }
+            assert_eq!(announced, dropped, "{instance}");
+            assert_eq!(announced.len(), 2);
+
+            // It never replaces the full light Home Assistant already has;
+            // only when Home Assistant restarts is it sent.
+            let kept = light_configs(&[Some(&full), Some(&odd)], true).await;
+            assert_eq!(kept.len(), 2, "{instance}");
+            assert_eq!(kept[0]["device"]["name"], "Fixture backlight");
+            assert_eq!(kept[0]["brightness"], true);
+
+            // c) Neither: the light is held, also when Home Assistant
+            // restarts, and without its entry there was none either.
+            assert!(light_configs(&[None], false).await.is_empty());
+            assert!(
+                light_configs(&[Some(&odd)], false).await.is_empty(),
+                "{instance}"
+            );
+        }
+    }
+
+    /// An omission noted before a control became unreadable must not be
+    /// confirmed by the first readable list afterwards: it takes two.
+    #[tokio::test]
+    async fn an_unreadable_control_resets_an_omission_noted_before_it() {
+        let state = state().await;
+        let full = || entities(&[("fan", json!({"a": 1})), ("preset", json!({"b": 2}))]);
+        let without_preset = || entities(&[("fan", json!({"a": 1}))]);
+        let removed = |events: &[(String, Value, bool)]| {
+            events.iter().any(|(_, payload, _)| payload.is_null())
+        };
+        for publish_fails in [false, true] {
+            let registry = DiscoveryRegistry::default();
+            let recorder = Recorder::default();
+            registry
+                .refresh(&at(full(), 1), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            registry
+                .refresh(&at(without_preset(), 2), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            assert!(registry.has_pending_removal("gv2mqtt-fixture").await);
+
+            let mut degraded = entities(&[("fan", json!({"a": 2}))]);
+            degraded.mark_inventory_degraded();
+            recorder.fail_next.store(publish_fails, Ordering::SeqCst);
+            let refreshed = registry
+                .refresh(&at(degraded, 3), &state, &recorder, false, None)
+                .await;
+            assert_eq!(refreshed.is_err(), publish_fails);
+            assert!(!registry.has_pending_removal("gv2mqtt-fixture").await);
+
+            registry
+                .refresh(&at(without_preset(), 4), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            assert!(
+                !removed(&recorder.events.lock().await),
+                "one readable list after the unreadable one removes nothing"
+            );
+            registry
+                .refresh(&at(without_preset(), 5), &state, &recorder, false, None)
+                .await
+                .unwrap();
+            assert!(
+                removed(&recorder.events.lock().await),
+                "two readable lists still remove what both leave out"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_entity_keeps_its_commands_without_making_the_list_a_guess() {
+        let list = held(
+            entities(&[("switch", json!({"command_topic": "gv2mqtt/switch/x"}))]),
+            "light",
+            json!({"command_topic": "gv2mqtt/light/x"}),
+        );
+        assert!(!list.is_complete(), "nothing may be removed");
+        assert!(
+            list.lists_every_readable_command(),
+            "commands are still checked against what was read"
+        );
+        assert_eq!(list.held_len(), 1);
+        assert_eq!(list.len(), 1, "a held entity is not announced");
+        assert_eq!(
+            list.command_topics().unwrap(),
+            HashSet::from([
+                "gv2mqtt/switch/x".to_string(),
+                "gv2mqtt/light/x".to_string()
+            ])
+        );
     }
 
     /// The list as built after the given device-list refresh.

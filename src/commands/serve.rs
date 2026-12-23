@@ -1,15 +1,15 @@
 use crate::lan_api::Client as LanClient;
 use crate::platform_api::{
-    DeviceListFetch, DeviceType, GoveeApiClient, HttpDeviceInfo, LEGACY_DEVICE_LIST_FETCHED_AT_MS,
+    DeviceListFailure, DeviceListFetch, DeviceType, GoveeApiClient, HttpDeviceInfo,
+    DEVICE_LIST_SOFT_TTL, LEGACY_DEVICE_LIST_FETCHED_AT_MS,
 };
 use crate::service::device::Device;
 use crate::service::hass::spawn_hass_integration;
 use crate::service::http::run_http_server;
 use crate::service::iot::start_iot_client;
 use crate::service::state::StateHandle;
-use crate::undoc_api::GoveeUndocumentedApi;
+use crate::undoc_api::{govee_failure_reason, GoveeUndocumentedApi, LoginAccountResponse};
 use crate::version_info::govee_version;
-use crate::UndocApiArguments;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
@@ -136,6 +136,17 @@ async fn enumerate_devices_via_platform_api(
 
     log::info!("Querying platform API for device list");
     let list = client.get_device_list().await?;
+    if list.saved_fallback {
+        log::warn!(
+            "Running on the saved device list: Govee's API gave no usable list. Devices \
+             keep their names, IDs and controls; the list is fetched again every 10 minutes."
+        );
+    } else if list.skipped_rows > 0 {
+        log::warn!(
+            "Running without {} devices Govee listed in a form this version cannot read.",
+            list.skipped_rows
+        );
+    }
     record_device_list(&state, list).await;
     Ok(())
 }
@@ -184,11 +195,29 @@ async fn update_platform_devices<P, PFut, F, Fut>(
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
+    // Older than the refresh interval, a list can only be a saved one. A new
+    // one that looks older than the last means that the clock was set back.
+    let is_saved = (Utc::now().timestamp_millis() as u64)
+        >= fetched_at_ms.saturating_add(DEVICE_LIST_SOFT_TTL.as_millis() as u64);
     let mut changed = Vec::with_capacity(devices.len());
-    for info in devices {
+    for mut info in devices {
         let device_id = info.device.clone();
         let (unchanged, new_fetch) = {
             let mut device = state.device_mut(&info.sku, &info.device).await;
+            // A failed request is answered with a saved list, which can be
+            // older than the one this device was last described by.
+            if is_saved
+                && device
+                    .http_device_list_fetched_at_ms
+                    .is_some_and(|current| current > fetched_at_ms)
+            {
+                continue;
+            }
+            // The running bridge can know a control no saved list has, for
+            // example after Purge Caches.
+            if let Some(current) = &device.http_device_info {
+                info.stand_in_from(current);
+            }
             let previous = device
                 .http_device_info
                 .as_ref()
@@ -215,19 +244,12 @@ async fn update_platform_devices<P, PFut, F, Fut>(
     }
 }
 
+/// Read the Govee account's device and room list into the device table.
+/// Returns the sign-in it used, which the IoT connection needs.
 async fn enumerate_devices_via_undo_api(
-    state: StateHandle,
-    client: Option<GoveeUndocumentedApi>,
-    args: &UndocApiArguments,
-) -> anyhow::Result<()> {
-    let (client, needs_start) = match client {
-        Some(client) => (client, true),
-        None => match state.get_undoc_client().await {
-            Some(client) => (client, false),
-            None => return Ok(()),
-        },
-    };
-
+    state: &StateHandle,
+    client: &GoveeUndocumentedApi,
+) -> anyhow::Result<LoginAccountResponse> {
     log::info!("Querying undocumented API for device + room list");
     let acct = client.login_account_cached().await?;
     let info = client.get_device_list(&acct.token).await?;
@@ -240,23 +262,193 @@ async fn enumerate_devices_via_undo_api(
         let room_name = group_by_id.get(&entry.group_id).map(|name| name.as_str());
         device.set_undoc_device_info(entry, room_name);
     }
-
-    if needs_start {
-        start_iot_client(args, state.clone(), Some(acct)).await?;
-    }
-    Ok(())
+    Ok(acct)
 }
 
-const ISSUE_76_EXPLANATION: &str = "\
-    Startup paused: Govee's API did not return your device list.\n\
-    Continuing without it would cause devices to get new, less descriptive\n\
-    entity IDs in Home Assistant, which can break automations and dashboards.\n\
-    \n\
-    Workaround: remove your Govee API credentials from the configuration.\n\
-    This limits govee2mqtt to LAN-only control (no cloud-only devices,\n\
-    less descriptive entity names).\n\
-    \n\
-    Details: https://github.com/wez/govee2mqtt/issues/76";
+/// How far one pass over the Govee account got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountPass {
+    /// No device and room list: the sign-in or the list request failed.
+    ListFailed,
+    /// The list is in, but the IoT connection could not be started.
+    IotFailed,
+    /// The list is in, and the IoT connection was already running.
+    Ready,
+    /// The list is in, and this pass started the IoT connection.
+    Started,
+}
+
+/// One pass over the Govee account: its device and room list, then the IoT
+/// connection if none is running. The same pass serves startup and the
+/// periodic retry, and it never stops the bridge: the account adds rooms,
+/// Tap-to-Run and account-only devices to what LAN and the Platform API
+/// already provide.
+///
+/// The list and the connection are separate results, so a connection that
+/// cannot be started does not discard a good list. `start_iot` is called at
+/// most once, and only while no connection is running.
+///
+/// A later pass repeats what can recover: an outage, or an IoT connection
+/// that did not start. A sign-in Govee refused for good is not repeated:
+/// the pass then sends nothing and leaves the devices as they are.
+async fn account_pass<S, Fut>(
+    state: &StateHandle,
+    client: &GoveeUndocumentedApi,
+    background: bool,
+    start_iot: S,
+) -> AccountPass
+where
+    S: FnOnce(LoginAccountResponse) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if sign_in_is_refused(client, background) {
+        return AccountPass::ListFailed;
+    }
+    let acct = match enumerate_devices_via_undo_api(state, client).await {
+        Ok(acct) => acct,
+        Err(err) => {
+            if !sign_in_is_refused(client, background) {
+                log::warn!(
+                    "{}",
+                    govee_failure_message(&govee_failure_reason(&err), background)
+                );
+            }
+            log::debug!("Govee account pass failed: {err:#}");
+            return AccountPass::ListFailed;
+        }
+    };
+    if state.get_iot_client().await.is_some() {
+        return AccountPass::Ready;
+    }
+    match start_iot(acct).await {
+        Ok(()) => AccountPass::Started,
+        Err(err) => {
+            log::warn!("{IOT_FAILURE_MESSAGE}");
+            log::debug!("Starting the IoT connection failed: {err:#}");
+            AccountPass::IotFailed
+        }
+    }
+}
+
+/// Whether Govee has refused the account sign-in for good. The first call
+/// that finds it so logs what the user must do; later calls log nothing.
+fn sign_in_is_refused(client: &GoveeUndocumentedApi, background: bool) -> bool {
+    if client.sign_in_refusal().is_none() {
+        return false;
+    }
+    if let Some(reason) = client.take_refusal_notice() {
+        log::warn!("{}", sign_in_refusal_message(&reason, background));
+    }
+    true
+}
+
+/// Whether a pass changed what Home Assistant should be told. A pass that
+/// started the IoT connection always counts: the one before it can have ended
+/// at any time since, and a device that waits for it may have been left out of
+/// a registration meanwhile.
+fn recovery_is_due(last: AccountPass, pass: AccountPass) -> bool {
+    match pass {
+        AccountPass::ListFailed => false,
+        AccountPass::IotFailed => pass != last,
+        AccountPass::Ready => !matches!(last, AccountPass::Ready | AccountPass::Started),
+        AccountPass::Started => true,
+    }
+}
+
+/// Send Home Assistant what a recovered account changes: rooms, devices
+/// that were waiting for the IoT connection, and Tap-to-Run scenes. Nothing
+/// else would send it until some device happened to report a change.
+pub(crate) async fn announce_account_recovery(state: &StateHandle) {
+    for device in state.devices().await {
+        if device.undoc_device_info.is_none() {
+            continue;
+        }
+        if let Err(err) = state.notify_of_state_change(&device.id).await {
+            log::error!("Unable to refresh discovery for device {device}: {err:#}");
+        }
+    }
+    if let Some(hass) = state.get_hass_client().await {
+        if let Err(err) = hass.refresh_account_entities(state).await {
+            log::error!("Unable to refresh the Tap-to-Run scenes: {err:#}");
+        }
+    }
+}
+
+const IOT_FAILURE_MESSAGE: &str = "\
+    The bridge is running, but the connection for Govee account devices (IoT) could\n\
+    not be started. Devices that work over LAN or the Platform API are not affected.\n\
+    Devices known only from the Govee account, and Tap-to-Run, wait for it. It is\n\
+    tried again in 10 minutes. Debug logging (RUST_LOG=govee=debug) shows the cause.";
+
+fn govee_failure_message(reason: &str, background: bool) -> String {
+    let retry = if background {
+        "Still no Govee account data"
+    } else {
+        "The bridge is running without Govee account data"
+    };
+    format!(
+        "{retry}: {reason}\n\
+         Devices that work over LAN or the Platform API keep their names, IDs and\n\
+         controls. Rooms, Tap-to-Run and devices known only from the Govee account are\n\
+         unavailable until that data can be read. It is retried every 10 minutes, and a\n\
+         retry never requests a 2FA email. Keep your credentials and the cache as\n\
+         they are; nothing in Home Assistant is removed or renamed."
+    )
+}
+
+/// The message for a sign-in Govee refused for good. It is logged once.
+fn sign_in_refusal_message(reason: &str, background: bool) -> String {
+    let lead = if background {
+        "The bridge has stopped retrying the Govee account sign-in"
+    } else {
+        "The bridge is running without Govee account data"
+    };
+    format!(
+        "{lead}: {reason}\n\
+         Devices that work over LAN or the Platform API keep their names, IDs and\n\
+         controls. Rooms, Tap-to-Run and devices known only from the Govee account\n\
+         that the bridge has not loaded yet stay unavailable.\n\
+         Govee refused this sign-in, and sending it again cannot succeed, so the\n\
+         bridge does not try it again until it is restarted. Make the change named\n\
+         above, then restart the bridge. Keep the cache as it is; nothing in Home\n\
+         Assistant is removed or renamed."
+    )
+}
+
+/// The message for the one stop that remains: the Platform API is
+/// configured, and there is neither a usable device list nor a saved one.
+fn platform_stop_message(failure: DeviceListFailure) -> String {
+    let (what, next) = match failure {
+        DeviceListFailure::KeyRejected(status) => (
+            format!("Govee rejected the configured API key (HTTP {status})"),
+            "Check the API key in the configuration, then start the bridge again.",
+        ),
+        DeviceListFailure::Unreadable => (
+            "Govee answered, but none of its device list could be read by this version".to_string(),
+            "Waiting will not fix this. Please report it with the bridge version and your\n\
+             device models; no IDs, keys or account details are needed.",
+        ),
+        DeviceListFailure::Unavailable => (
+            "Govee's API did not return your device list".to_string(),
+            "This is usually temporary. Start the bridge again later. The Docker setup from\n\
+             the guide restarts it by itself; the add-on does so only while its watchdog is\n\
+             switched on.",
+        ),
+        DeviceListFailure::FailedMomentsAgo => (
+            "requesting your device list from Govee failed less than a minute ago".to_string(),
+            "The message of that earlier stop names the cause. Govee is asked again when the\n\
+             bridge starts a minute or more after it.",
+        ),
+    };
+    format!(
+        "The bridge has stopped: {what}, and no saved device list is available.\n\
+         Starting without the list would give your devices new, less descriptive entity\n\
+         IDs in Home Assistant, which can break automations and dashboards.\n\
+         {next}\n\
+         Keep your credentials and the cache as they are, and do not delete devices in\n\
+         Home Assistant: nothing there has been removed."
+    )
+}
 
 impl ServeCommand {
     pub async fn run(&self, args: &crate::Args) -> anyhow::Result<()> {
@@ -270,9 +462,8 @@ impl ServeCommand {
             if let Err(err) =
                 enumerate_devices_via_platform_api(state.clone(), Some(client.clone())).await
             {
-                anyhow::bail!(
-                    "Error during initial platform API discovery: {err:#}\n{ISSUE_76_EXPLANATION}"
-                );
+                log::debug!("Initial platform API discovery failed: {err:#}");
+                anyhow::bail!("{}", platform_stop_message(DeviceListFailure::of(&err)));
             }
 
             // only record the client after we've completed the
@@ -292,33 +483,36 @@ impl ServeCommand {
             });
         }
         if let Ok(client) = args.undoc_args.api_client() {
-            if let Err(err) = enumerate_devices_via_undo_api(
-                state.clone(),
-                Some(client.clone()),
-                &args.undoc_args,
-            )
-            .await
-            {
-                anyhow::bail!(
-                    "Error during initial undoc API discovery: {err:#}\n{ISSUE_76_EXPLANATION}"
-                );
-            }
+            // The account is optional: when it cannot be used, the bridge
+            // starts with what LAN and the Platform API provide.
+            let first = account_pass(&state, &client, false, |acct| {
+                start_iot_client(&args.undoc_args, state.clone(), Some(acct))
+            })
+            .await;
 
-            // only record the client after we've completed the
-            // initial undoc disco attempt
-            state.set_undoc_client(client.with_code(None)).await;
+            // Only the sign-in above may ask Govee to email a 2FA code, and
+            // only it uses a configured code. The client kept for retries
+            // and for lookups while serving does neither. It also remembers
+            // a sign-in Govee refused for good, above or later, and then
+            // signs in no more: the retry is for outages.
+            let client = client.with_code(None).without_verification_requests();
+            state.set_undoc_client(client.clone()).await;
 
             // spawn periodic discovery task
             let state = state.clone();
             let args = args.undoc_args.clone();
             tokio::spawn(async move {
+                let mut last = first;
                 loop {
                     sleep(Duration::from_secs(600)).await;
-                    if let Err(err) =
-                        enumerate_devices_via_undo_api(state.clone(), None, &args).await
-                    {
-                        log::error!("Error during periodic undoc API discovery: {err:#}");
+                    let pass = account_pass(&state, &client, true, |acct| {
+                        start_iot_client(&args, state.clone(), Some(acct))
+                    })
+                    .await;
+                    if recovery_is_due(last, pass) {
+                        announce_account_recovery(&state).await;
                     }
+                    last = pass;
                 }
             });
         }
@@ -508,6 +702,416 @@ mod test {
         false
     }
 
+    /// The account's device list with its first device given the id and
+    /// model of a device the Platform API also lists.
+    fn account_list_naming(info: &HttpDeviceInfo) -> String {
+        let mut list: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/undoc-device-list.json")).unwrap();
+        list["devices"][0]["device"] = info.device.clone().into();
+        list["devices"][0]["sku"] = info.sku.clone().into();
+        list["devices"][0]["groupId"] = 1001.into();
+        assert_eq!(list["groups"][0]["groupId"], 1001);
+        assert_eq!(list["groups"][0]["groupName"], "Bedroom");
+        list.to_string()
+    }
+
+    /// The account's own device list, asked for with email and password, has
+    /// an entry this version cannot read. The first pass at startup goes on
+    /// without the account, the devices from the Platform API stay, and the
+    /// rooms arrive once the list can be read again.
+    #[tokio::test]
+    async fn an_odd_entry_in_the_account_list_does_not_stop_the_start() {
+        use crate::undoc_api::test::{
+            account_cache_guard, account_service, sign_in_ok, AccountReplies,
+        };
+
+        let _guard = account_cache_guard().await;
+        let (info, _) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+        let good = account_list_naming(&info);
+        for odd in [
+            serde_json::json!({"sku": "GeneralGroup", "device": "room"}),
+            serde_json::json!({"sku": null}),
+            serde_json::json!("not a device"),
+        ] {
+            crate::cache::invalidate_key("undoc-api", "account-info").ok();
+            let state: StateHandle = Arc::new(crate::service::state::State::new());
+            update_platform_devices(&state, vec![info.clone()], 1, no_pending, |_| async {
+                Ok(())
+            })
+            .await;
+            let mut list: serde_json::Value = serde_json::from_str(&good).unwrap();
+            list["devices"].as_array_mut().unwrap().push(odd.clone());
+            let (base, replies, _requested) = account_service(AccountReplies {
+                login: (200, sign_in_ok()),
+                devices: (200, list.to_string()),
+            });
+            let client = GoveeUndocumentedApi::new(
+                format!("{}@example.com", uuid::Uuid::new_v4().simple()),
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .with_api_base_for_test(base);
+
+            let pass = account_pass(&state, &client, false, |_| async {
+                panic!("no IoT connection without the account's list")
+            })
+            .await;
+            assert_eq!(pass, AccountPass::ListFailed, "{odd}");
+            assert_eq!(client.sign_in_refusal(), None, "the pass is repeated");
+            let device = state.device_by_id(&info.device).await.unwrap();
+            assert_eq!(device.name(), "Fixture neighbour");
+            assert!(device.is_controllable());
+            assert!(device.room_name().is_none());
+            assert_eq!(state.devices().await.len(), 1);
+
+            replies.lock().unwrap().devices = (200, good.clone());
+            let pass = account_pass(&state, &client, true, |_| async { Ok(()) }).await;
+            assert_eq!(pass, AccountPass::Started);
+            let device = state.device_by_id(&info.device).await.unwrap();
+            assert_eq!(device.room_name(), Some("Bedroom"));
+        }
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+    }
+
+    /// Issue 62 end to end, against loopback fixtures only: a sign-in that
+    /// fails in an outage neither stops the bridge nor touches the devices
+    /// it has; every retry asks Govee again; and when the account answers
+    /// the room arrives and the IoT connection is started once, by the same
+    /// step startup uses, with a failed first start retried and no second
+    /// connection beside a running one.
+    #[tokio::test]
+    async fn an_outage_keeps_devices_and_recovers_without_a_restart() {
+        use crate::undoc_api::test::{
+            account_cache_guard, account_service, sign_in_ok, AccountReplies,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = account_cache_guard().await;
+        let (info, _) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        update_platform_devices(&state, vec![info.clone()], 1, no_pending, |_| async {
+            Ok(())
+        })
+        .await;
+
+        let (base, replies, requested) = account_service(AccountReplies {
+            login: (503, "{}".to_string()),
+            devices: (200, account_list_naming(&info)),
+        });
+        let client = GoveeUndocumentedApi::new(
+            format!("{}@example.com", uuid::Uuid::new_v4().simple()),
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .with_api_base_for_test(base)
+        .with_code(None)
+        .without_verification_requests();
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let failing_start = |starts: Arc<AtomicUsize>| {
+            move |_acct: LoginAccountResponse| async move {
+                starts.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("synthetic IoT transport failure")
+            }
+        };
+        let working_start = |starts: Arc<AtomicUsize>, state: StateHandle| {
+            move |acct: LoginAccountResponse| async move {
+                starts.fetch_add(1, Ordering::SeqCst);
+                crate::service::iot::install_iot_session(
+                    state,
+                    mosquitto_rs::Client::with_auto_id()?,
+                    acct,
+                )
+                .await
+            }
+        };
+
+        // Govee's account service is failing, twice.
+        for _ in 0..2 {
+            let pass = account_pass(&state, &client, true, failing_start(starts.clone())).await;
+            assert_eq!(pass, AccountPass::ListFailed);
+        }
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            0,
+            "no IoT start without a sign-in"
+        );
+        let paths = requested.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2, "every pass asks Govee again: {paths:?}");
+        assert!(
+            paths.iter().all(|path| path.ends_with("/v2/login")),
+            "{paths:?}"
+        );
+        assert_eq!(client.sign_in_refusal(), None, "an outage is no refusal");
+        let device = state.device_by_id(&info.device).await.unwrap();
+        assert_eq!(device.name(), "Fixture neighbour", "the name stays");
+        assert!(device.http_device_info.is_some());
+        assert!(device.room_name().is_none());
+        assert!(device.is_controllable());
+        assert_eq!(state.devices().await.len(), 1, "no device is dropped");
+
+        // The account answers again, but the first IoT start fails: the
+        // list is kept, and the bridge goes on.
+        replies.lock().unwrap().login = (200, sign_in_ok());
+        let pass = account_pass(&state, &client, true, failing_start(starts.clone())).await;
+        assert_eq!(pass, AccountPass::IotFailed);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let device = state.device_by_id(&info.device).await.unwrap();
+        assert_eq!(device.room_name(), Some("Bedroom"), "the room has arrived");
+        assert_eq!(device.name(), "Fixture neighbour");
+        assert!(state.get_iot_client().await.is_none());
+
+        // The next pass starts it; later passes leave the running one alone.
+        let pass = account_pass(
+            &state,
+            &client,
+            true,
+            working_start(starts.clone(), state.clone()),
+        )
+        .await;
+        assert_eq!(pass, AccountPass::Started);
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        let session = state.get_iot_client().await.unwrap().session();
+        for _ in 0..2 {
+            let pass = account_pass(
+                &state,
+                &client,
+                true,
+                working_start(starts.clone(), state.clone()),
+            )
+            .await;
+            assert_eq!(pass, AccountPass::Ready);
+        }
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            2,
+            "no second start beside a running connection"
+        );
+        assert_eq!(state.get_iot_client().await.unwrap().session(), session);
+        assert_eq!(
+            requested
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.ends_with("/verification"))
+                .count(),
+            0
+        );
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+    }
+
+    /// Each way Govee refuses a sign-in for good, as `serve` meets it: at
+    /// startup, then on the client kept for retries. The bridge keeps its
+    /// devices, and after the refused sign-in nothing more reaches the
+    /// account service: not from the periodic pass, not from a Tap-to-Run
+    /// lookup, and not once Govee would accept the sign-in. A restart signs
+    /// in again.
+    #[tokio::test]
+    async fn no_sign_in_reaches_govee_after_a_refusal() {
+        use crate::undoc_api::test::{
+            account_cache_guard, account_service, sign_in_ok, sign_in_requests, AccountReplies,
+            SIGN_IN_NEEDS_2FA,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = account_cache_guard().await;
+        let (info, _) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+        // The answer, the configured 2FA code, and the emails the sign-in
+        // at startup asks Govee for.
+        for (refusal, code, emails) in [
+            (r#"{"status":400,"message":"fixture"}"#, None, 0),
+            (SIGN_IN_NEEDS_2FA, None, 1),
+            (r#"{"status":455,"message":"fixture"}"#, Some("123456"), 0),
+        ] {
+            crate::cache::invalidate_key("undoc-api", "account-info").ok();
+            crate::cache::invalidate_key("undoc-api", "one-click-shortcuts").ok();
+            let state: StateHandle = Arc::new(crate::service::state::State::new());
+            update_platform_devices(&state, vec![info.clone()], 1, no_pending, |_| async {
+                Ok(())
+            })
+            .await;
+            let (base, replies, requested) = account_service(AccountReplies {
+                login: (200, refusal.to_string()),
+                devices: (200, account_list_naming(&info)),
+            });
+            let email = format!("{}@example.com", uuid::Uuid::new_v4().simple());
+            let starts = Arc::new(AtomicUsize::new(0));
+            let failing_start = |starts: Arc<AtomicUsize>| {
+                move |_acct: LoginAccountResponse| async move {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("synthetic IoT transport failure")
+                }
+            };
+
+            let password = uuid::Uuid::new_v4().to_string();
+
+            // Startup, in the order `serve` uses.
+            let startup = GoveeUndocumentedApi::new(email.clone(), password.clone())
+                .with_api_base_for_test(base.clone())
+                .with_code(code.map(str::to_string));
+            let first = account_pass(&state, &startup, false, failing_start(starts.clone())).await;
+            assert_eq!(first, AccountPass::ListFailed, "{refusal}");
+            let client = startup.with_code(None).without_verification_requests();
+            state.set_undoc_client(client.clone()).await;
+            let after_startup = requested.lock().unwrap().clone();
+            assert_eq!(sign_in_requests(&requested), 1, "{after_startup:?}");
+            assert_eq!(after_startup.len(), 1 + emails, "{after_startup:?}");
+            assert!(client.sign_in_refusal().is_some(), "{refusal}");
+            assert_eq!(
+                client.take_refusal_notice(),
+                None,
+                "{refusal}: the pass at startup has told the user"
+            );
+
+            // Govee still refuses: three periodic passes and a Tap-to-Run
+            // lookup send nothing.
+            for _ in 0..3 {
+                let pass = account_pass(&state, &client, true, failing_start(starts.clone())).await;
+                assert_eq!(pass, AccountPass::ListFailed);
+            }
+            let lookup = state
+                .get_undoc_client()
+                .await
+                .unwrap()
+                .parse_one_clicks()
+                .await
+                .err()
+                .expect("the lookup has no sign-in to use");
+            assert!(
+                format!("{lookup:#}").contains("not sent again until the bridge is restarted"),
+                "{lookup:#}"
+            );
+            assert!(
+                crate::cache::CACHE
+                    .load()
+                    .topic("undoc-api")
+                    .unwrap()
+                    .get("one-click-shortcuts")
+                    .unwrap()
+                    .is_none(),
+                "the lookup leaves no failure behind for the next start"
+            );
+
+            // Govee would accept the sign-in by now, and the short record
+            // of a failed request has run out: still nothing is sent.
+            replies.lock().unwrap().login = (200, sign_in_ok());
+            crate::cache::invalidate_key("undoc-api", "account-info").ok();
+            for _ in 0..3 {
+                let pass = account_pass(&state, &client, true, failing_start(starts.clone())).await;
+                assert_eq!(pass, AccountPass::ListFailed);
+            }
+            assert!(state
+                .get_undoc_client()
+                .await
+                .unwrap()
+                .login_account_cached()
+                .await
+                .is_err());
+            assert_eq!(
+                *requested.lock().unwrap(),
+                after_startup,
+                "{refusal}: nothing reached the account service after the refused sign-in"
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 0, "no IoT start either");
+            let device = state.device_by_id(&info.device).await.unwrap();
+            assert_eq!(device.name(), "Fixture neighbour", "the name stays");
+            assert!(device.http_device_info.is_some());
+            assert!(device.room_name().is_none());
+            assert!(device.is_controllable());
+            assert_eq!(state.devices().await.len(), 1, "no device is dropped");
+
+            // A restart builds a new client, and that one signs in.
+            let restarted = GoveeUndocumentedApi::new(email, password)
+                .with_api_base_for_test(base)
+                .without_verification_requests();
+            let pass = account_pass(&state, &restarted, false, failing_start(starts.clone())).await;
+            assert_eq!(pass, AccountPass::IotFailed, "{refusal}");
+            assert_eq!(sign_in_requests(&requested), 2);
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            let device = state.device_by_id(&info.device).await.unwrap();
+            assert_eq!(device.room_name(), Some("Bedroom"), "the room has arrived");
+            assert_eq!(device.name(), "Fixture neighbour");
+        }
+        crate::cache::invalidate_key("undoc-api", "account-info").ok();
+        crate::cache::invalidate_key("undoc-api", "one-click-shortcuts").ok();
+    }
+
+    #[test]
+    fn home_assistant_is_told_when_a_pass_changes_what_it_can_show() {
+        use AccountPass::{IotFailed, ListFailed, Ready, Started};
+        // The account arrived.
+        assert!(recovery_is_due(ListFailed, IotFailed));
+        assert!(recovery_is_due(ListFailed, Ready));
+        assert!(recovery_is_due(IotFailed, Ready));
+        // Nothing new.
+        assert!(!recovery_is_due(Ready, Ready));
+        assert!(!recovery_is_due(Started, Ready));
+        assert!(!recovery_is_due(IotFailed, IotFailed));
+        for last in [ListFailed, IotFailed, Ready, Started] {
+            assert!(!recovery_is_due(last, ListFailed));
+            // The IoT connection arrived, or it ended and is back.
+            assert!(recovery_is_due(last, Started));
+        }
+    }
+
+    #[test]
+    fn the_stop_message_names_the_cause_and_never_says_to_remove_credentials() {
+        let rejected = platform_stop_message(DeviceListFailure::KeyRejected(401));
+        assert!(rejected.contains("rejected the configured API key (HTTP 401)"));
+        let unreadable = platform_stop_message(DeviceListFailure::Unreadable);
+        assert!(unreadable.contains("could be read by this version"));
+        assert!(unreadable.contains("Waiting will not fix this"));
+        let outage = platform_stop_message(DeviceListFailure::Unavailable);
+        assert!(outage.contains("did not return your device list"));
+        assert!(outage.contains("usually temporary"));
+        assert!(outage.contains("only while its watchdog is"));
+        let repeated = platform_stop_message(DeviceListFailure::FailedMomentsAgo);
+        assert!(repeated.contains("earlier stop names the cause"));
+        assert!(!repeated.contains("usually temporary"));
+        for message in [rejected, unreadable, outage, repeated] {
+            assert!(message.starts_with("The bridge has stopped"), "{message}");
+            assert!(
+                message.contains("no saved device list is available"),
+                "{message}"
+            );
+            assert!(
+                message.contains("Keep your credentials and the cache"),
+                "{message}"
+            );
+            assert!(!message.to_lowercase().contains("remove your"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_account_warning_says_the_bridge_runs_and_no_email_was_requested() {
+        for background in [false, true] {
+            let message = govee_failure_message("fixture reason.", background);
+            assert!(message.contains("fixture reason."));
+            assert!(message.contains("keep their names, IDs and"), "{message}");
+            assert!(message.contains("never requests a 2FA email"), "{message}");
+            assert!(message.contains("Keep your credentials and the cache"));
+            assert!(!message.to_lowercase().contains("remove your"));
+        }
+        assert!(govee_failure_message("x", false).contains("The bridge is running"));
+    }
+
+    #[test]
+    fn the_refusal_warning_says_what_to_do_and_that_nothing_is_retried() {
+        for background in [false, true] {
+            let message = sign_in_refusal_message("fixture reason.", background);
+            assert!(message.contains("fixture reason."));
+            assert!(message.contains("keep their names, IDs and"), "{message}");
+            assert!(
+                message.contains("does not try it again until it is restarted"),
+                "{message}"
+            );
+            assert!(message.contains("then restart the bridge"), "{message}");
+            assert!(message.contains("Keep the cache as it is"), "{message}");
+            assert!(!message.contains("retried every 10 minutes"), "{message}");
+            assert!(!message.to_lowercase().contains("remove your"), "{message}");
+        }
+        assert!(sign_in_refusal_message("x", false).contains("The bridge is running"));
+        assert!(sign_in_refusal_message("x", true).contains("has stopped retrying"));
+    }
+
     #[tokio::test]
     async fn an_unchanged_list_refreshes_a_device_with_a_pending_removal() {
         let info = purifier().http_device_info.unwrap();
@@ -568,6 +1172,88 @@ mod test {
         assert_eq!(notified.lock().await.len(), 2, "a changed device refreshes");
     }
 
+    /// One failed request is answered with a saved list. When that list is
+    /// older than what the running bridge knows, the device keeps its current
+    /// name, and Home Assistant is told nothing.
+    #[tokio::test]
+    async fn an_older_saved_list_does_not_replace_a_newer_description() {
+        let current = purifier().http_device_info.unwrap();
+        let mut older = current.clone();
+        older.device_name = "Earlier name".to_string();
+        let state = Arc::new(crate::service::state::State::new());
+        update_platform_devices(&state, vec![current.clone()], 9, no_pending, |_| async {
+            Ok(())
+        })
+        .await;
+        for fetched_at_ms in [7, LEGACY_DEVICE_LIST_FETCHED_AT_MS] {
+            update_platform_devices(
+                &state,
+                vec![older.clone()],
+                fetched_at_ms,
+                |_| async { true },
+                |id| async move { panic!("{id} did not change") },
+            )
+            .await;
+            let device = state.device_by_id(&current.device).await.unwrap();
+            assert_eq!(device.name(), current.device_name);
+            assert_eq!(device.http_device_list_fetched_at_ms, Some(9));
+        }
+
+        // The clock ran ahead and is corrected: a list fetched now counts.
+        let now = Utc::now().timestamp_millis() as u64;
+        for (info, fetched_at_ms) in [(current, now + 3_600_000), (older, now)] {
+            update_platform_devices(
+                &state,
+                vec![info.clone()],
+                fetched_at_ms,
+                no_pending,
+                |_| async { Ok(()) },
+            )
+            .await;
+            let device = state.device_by_id(&info.device).await.unwrap();
+            assert_eq!(device.name(), info.device_name);
+        }
+    }
+
+    /// After Purge Caches no saved description is left, but the running bridge
+    /// still knows the control Govee now sends in an unreadable form.
+    #[tokio::test]
+    async fn a_running_bridge_keeps_a_control_that_becomes_unreadable() {
+        let (_, marked) = crate::platform_api::test::devices_with_an_unreadable_control(None);
+        let mut full = marked.clone();
+        full.capabilities.pop();
+        let brightness = full.capabilities[2].clone();
+        assert_eq!(brightness.instance, "brightness");
+        let mut without = marked;
+        without.capabilities.remove(2);
+
+        // As read when the last fully readable list is older than the
+        // brightness control.
+        let mut stood_in = without.clone();
+        let mut oldest = full.clone();
+        oldest.capabilities.remove(2);
+        stood_in.stand_in_from(&oldest);
+        assert!(!stood_in.lacks_unreadable_controls());
+        assert!(!stood_in.supports_brightness());
+
+        let state = Arc::new(crate::service::state::State::new());
+        for (info, fetched_at_ms) in [(full, 1), (without.clone(), 2), (without, 3), (stood_in, 4)]
+        {
+            let id = info.device.clone();
+            update_platform_devices(&state, vec![info], fetched_at_ms, no_pending, |_| async {
+                Ok(())
+            })
+            .await;
+            let device = state.device_by_id(&id).await.unwrap();
+            let info = device.http_device_info.unwrap();
+            assert!(info.supports_brightness(), "list {fetched_at_ms}");
+            assert_eq!(
+                info.unreadable_capabilities().len(),
+                usize::from(fetched_at_ms > 1)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_earlier_description_only_fills_in_for_a_device_without_one() {
         let earlier = purifier().http_device_info.unwrap();
@@ -576,6 +1262,8 @@ mod test {
             fetched_at_ms: 9,
             devices: vec![],
             unreadable: vec![earlier.clone()],
+            skipped_rows: 0,
+            saved_fallback: false,
         };
         record_device_list(&state, unreadable.clone()).await;
         let restarted = state.device_by_id(&earlier.device).await.unwrap();
@@ -592,6 +1280,8 @@ mod test {
             fetched_at_ms: 7,
             devices: vec![current],
             unreadable: vec![],
+            skipped_rows: 0,
+            saved_fallback: false,
         };
         record_device_list(&state, readable).await;
         record_device_list(&state, unreadable).await;

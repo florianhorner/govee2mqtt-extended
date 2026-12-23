@@ -1,4 +1,4 @@
-use crate::cache::{cache_get, cache_get_inner, CacheComputeResult, CacheGetOptions};
+use crate::cache::{cache_get, cache_get_inner, CacheComputeResult, CacheGetOptions, NoCacheError};
 use crate::hass_mqtt::climate::parse_temperature_constraints;
 use crate::opt_env_var;
 use crate::sensitive::{
@@ -13,7 +13,7 @@ use anyhow::Context;
 use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value as JsonValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -177,40 +177,60 @@ impl GoveeApiClient {
         self.device_list_through(&crate::cache::CACHE.load()).await
     }
 
+    /// The list Govee sends now, and during an outage the newest saved one:
+    /// the last fully readable list, one an earlier version cached, or one
+    /// in which some control or entry could not be read.
     async fn device_list_through(
         &self,
         cache: &sqlite_cache::Cache,
     ) -> anyhow::Result<DeviceListFetch> {
-        or_legacy_device_list(self.fetch_device_list(cache).await, cache)
+        let mut partial = None;
+        let fetched = self.fetch_device_list(cache, &mut partial).await;
+        if let Some(list) = partial {
+            return Ok(list);
+        }
+        newest_saved_list(or_legacy_device_list(fetched, cache), cache)
     }
 
+    /// Only a fully readable list is returned through, and written under,
+    /// the cache key that earlier versions also read. A list with an
+    /// unreadable control or entry is handed back in `partial` instead, and
+    /// leaves the last fully readable copy in place.
     async fn fetch_device_list(
         &self,
         cache: &sqlite_cache::Cache,
+        partial: &mut Option<DeviceListFetch>,
     ) -> anyhow::Result<DeviceListFetch> {
         cache_get_inner(
             cache,
             CacheGetOptions {
                 topic: "http-api",
                 key: "device-list-fetch",
-                soft_ttl: Duration::from_secs(900),
+                soft_ttl: DEVICE_LIST_SOFT_TTL,
                 hard_ttl: ONE_WEEK,
                 negative_ttl: Duration::from_secs(60),
                 allow_stale: true,
             },
             async {
+                // A partly readable list keeps the same refresh interval as a
+                // fully readable one.
+                if let Some(list) = saved_partial_list(cache, true) {
+                    *partial = Some(list);
+                    return Err(NoCacheError(anyhow::anyhow!(PARTIAL_LIST_MARKER)).into());
+                }
                 let url = self.endpoint("/router/api/v1/user/devices");
-                let resp: GetDevicesResponse<JsonValue> =
-                    self.get_request_with_json_response(url).await?;
-                check_reply(resp.code, &resp.message, !resp.data.is_empty())?;
+                let body: JsonValue = self.get_request_with_json_response(url).await?;
                 let fetched_at_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_millis() as u64;
-                Ok(CacheComputeResult::Value(read_device_entries(
-                    resp.data,
-                    earlier_devices(cache),
-                    fetched_at_ms,
-                )?))
+                let list = read_device_list(&body, earlier_devices(cache), fetched_at_ms)?;
+                if list.is_fully_readable() {
+                    forget_partial_list(cache);
+                    return Ok(CacheComputeResult::Value(list));
+                }
+                save_partial_list(cache, &list);
+                *partial = Some(list);
+                Err(NoCacheError(anyhow::anyhow!(PARTIAL_LIST_MARKER)).into())
             },
         )
         .await
@@ -923,59 +943,436 @@ pub struct DeviceListFetch {
     /// described them.
     #[serde(default)]
     pub unreadable: Vec<HttpDeviceInfo>,
+    /// Entries Govee sent that could not be read and for which there is no
+    /// earlier description. Their absence says nothing about whether the
+    /// devices exist.
+    #[serde(skip)]
+    pub skipped_rows: usize,
+    /// The list was saved earlier, only partly readable, and is served
+    /// because Govee's API gave no usable answer now.
+    #[serde(skip)]
+    pub saved_fallback: bool,
 }
 
 impl DeviceListFetch {
     fn into_devices(self) -> Vec<HttpDeviceInfo> {
         self.devices.into_iter().chain(self.unreadable).collect()
     }
+
+    fn is_fully_readable(&self) -> bool {
+        self.unreadable.is_empty()
+            && self.skipped_rows == 0
+            && self
+                .devices
+                .iter()
+                .all(|info| info.unreadable_capabilities().is_empty())
+    }
 }
 
+/// Descriptions to fall back on for a device whose entry or control cannot be
+/// read, from the saved lists, newest first. The partly readable one can be
+/// the older of the two after a version that does not know it has run.
 fn earlier_devices(cache: &sqlite_cache::Cache) -> Vec<HttpDeviceInfo> {
-    crate::cache::read_cached_value(cache, "http-api", "device-list-fetch")
-        .or_else(|| legacy_device_list(cache))
-        .map(DeviceListFetch::into_devices)
-        .unwrap_or_default()
+    let mut lists: Vec<DeviceListFetch> = saved_partial_list(cache, false)
+        .into_iter()
+        .chain(
+            crate::cache::read_cached_value(cache, "http-api", "device-list-fetch")
+                .or_else(|| legacy_device_list(cache)),
+        )
+        .collect();
+    lists.sort_by_key(|list| std::cmp::Reverse(list.fetched_at_ms));
+    lists
+        .into_iter()
+        .flat_map(DeviceListFetch::into_devices)
+        .collect()
 }
 
-/// Read each entry on its own, so one that Govee sends in an unknown shape
-/// does not cost the household its other devices.
-fn read_device_entries(
-    entries: Vec<JsonValue>,
+pub(crate) const DEVICE_LIST_SOFT_TTL: Duration = Duration::from_secs(900);
+const PARTIAL_LIST_MARKER: &str = "the device list has entries this version cannot read";
+
+/// A device list in which some control or entry could not be read is saved
+/// here, apart from the fully readable list. Versions that do not know this
+/// entry never read it, so none can mistake it for a complete list.
+const PARTIAL_LIST_KEY: &str = "device-list-partly-readable-v1";
+const PARTIAL_LIST_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct SavedPartialList {
+    version: u32,
+    fetched_at_ms: u64,
+    devices: Vec<SavedPartialDevice>,
+    /// Devices whose entry could not be read, as an earlier list described
+    /// them.
+    unreadable: Vec<SavedPartialDevice>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedPartialDevice {
+    /// The device with the controls that could be read.
+    info: HttpDeviceInfo,
+    /// Place in the control list and type, or `unknown`, of each control
+    /// that could not be read.
+    unreadable_controls: Vec<(usize, String)>,
+    /// Whether `info` holds the controls of an earlier description in place
+    /// of the ones that could not be read.
+    stood_in: bool,
+}
+
+impl SavedPartialDevice {
+    fn new(info: &HttpDeviceInfo) -> Self {
+        let mut readable = info.clone();
+        readable.capabilities.retain(|cap| !cap.is_unreadable());
+        Self {
+            info: readable,
+            unreadable_controls: info
+                .capabilities
+                .iter()
+                .enumerate()
+                .filter_map(|(at, cap)| {
+                    Some((at, unreadable_category_label(&cap.unreadable_category()?)))
+                })
+                .collect(),
+            stood_in: !info.lacks_unreadable_controls(),
+        }
+    }
+
+    /// A control that was unreadable stays marked, in its place, across a
+    /// restart, so the restored device equals the one that was saved.
+    fn restore(self) -> HttpDeviceInfo {
+        let mut info = self.info;
+        info.capabilities.retain(|cap| !cap.is_unreadable());
+        for (at, label) in &self.unreadable_controls {
+            let kind = label.parse::<DeviceCapabilityKind>().ok();
+            info.capabilities.insert(
+                (*at).min(info.capabilities.len()),
+                DeviceCapability::unreadable(kind.as_ref()),
+            );
+        }
+        if self.stood_in {
+            info.mark_stood_in();
+        }
+        info
+    }
+}
+
+fn save_partial_list(cache: &sqlite_cache::Cache, list: &DeviceListFetch) {
+    let saved = SavedPartialList {
+        version: PARTIAL_LIST_VERSION,
+        fetched_at_ms: list.fetched_at_ms,
+        devices: list.devices.iter().map(SavedPartialDevice::new).collect(),
+        unreadable: list
+            .unreadable
+            .iter()
+            .map(SavedPartialDevice::new)
+            .collect(),
+    };
+    let written = serde_json::to_vec(&saved)
+        .map_err(anyhow::Error::from)
+        .and_then(|data| {
+            Ok(cache
+                .topic("http-api")?
+                .set(PARTIAL_LIST_KEY, &data, ONE_WEEK)?)
+        });
+    if let Err(err) = written {
+        log::warn!("Could not save the device list for use during an outage: {err:#}");
+    }
+}
+
+fn forget_partial_list(cache: &sqlite_cache::Cache) {
+    if let Ok(topic) = cache.topic("http-api") {
+        let _ = topic.delete(PARTIAL_LIST_KEY);
+    }
+}
+
+/// Read the saved partly readable list. With `fresh_only`, only one fetched
+/// within the refresh interval, which is then still the current list.
+fn saved_partial_list(cache: &sqlite_cache::Cache, fresh_only: bool) -> Option<DeviceListFetch> {
+    let value = cache.topic("http-api").ok()?.get(PARTIAL_LIST_KEY).ok()??;
+    let saved: SavedPartialList = serde_json::from_slice(&value.data).ok()?;
+    if saved.version != PARTIAL_LIST_VERSION {
+        return None;
+    }
+    if fresh_only {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64;
+        let age_ms = now_ms.checked_sub(saved.fetched_at_ms)?;
+        if age_ms >= DEVICE_LIST_SOFT_TTL.as_millis() as u64 {
+            return None;
+        }
+    }
+    let restore = |devices: Vec<SavedPartialDevice>| {
+        devices
+            .into_iter()
+            .map(SavedPartialDevice::restore)
+            .collect()
+    };
+    Some(DeviceListFetch {
+        fetched_at_ms: saved.fetched_at_ms,
+        devices: restore(saved.devices),
+        unreadable: restore(saved.unreadable),
+        skipped_rows: 0,
+        saved_fallback: false,
+    })
+}
+
+/// When Govee cannot supply the list, serve the saved partly readable one if
+/// it is newer than the fully readable copy, or the only one. It carries no
+/// fetch time, so discovery treats it like a list an earlier version cached:
+/// it neither starts nor confirms the removal of anything.
+fn newest_saved_list(
+    fetched: anyhow::Result<DeviceListFetch>,
+    cache: &sqlite_cache::Cache,
+) -> anyhow::Result<DeviceListFetch> {
+    let newer = saved_partial_list(cache, false).filter(|saved| {
+        fetched
+            .as_ref()
+            .map_or(true, |list| list.fetched_at_ms < saved.fetched_at_ms)
+    });
+    let Some(mut list) = newer else {
+        return fetched;
+    };
+    log::warn!(
+        "Govee's device list is unavailable. Using the saved list, which could be \
+         read only in part; nothing is removed on its account."
+    );
+    list.fetched_at_ms = LEGACY_DEVICE_LIST_FETCHED_AT_MS;
+    list.saved_fallback = true;
+    Ok(list)
+}
+
+/// What kept the device list from being fetched, for the message shown
+/// when the bridge has to stop over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceListFailure {
+    /// Govee refused the API key.
+    KeyRejected(u16),
+    /// Govee answered, in a form this version cannot use.
+    Unreadable,
+    /// No usable answer: an outage, a network fault, a rate limit.
+    Unavailable,
+    /// A request failed moments ago and was not repeated. The cache does
+    /// not keep the reason.
+    FailedMomentsAgo,
+}
+
+impl DeviceListFailure {
+    pub fn of(err: &anyhow::Error) -> Self {
+        if crate::cache::is_cached_failure(err) {
+            return Self::FailedMomentsAgo;
+        }
+        for cause in err.chain() {
+            if cause.downcast_ref::<DeviceListUnreadable>().is_some() {
+                return Self::Unreadable;
+            }
+            let status = cause
+                .downcast_ref::<HttpStatusFailure>()
+                .map(HttpStatusFailure::status)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<HttpRequestFailed>()
+                        .map(HttpRequestFailed::status)
+                });
+            if let Some(status) = status {
+                return match status.as_u16() {
+                    code @ (401 | 403) => Self::KeyRejected(code),
+                    _ => Self::Unavailable,
+                };
+            }
+        }
+        Self::Unavailable
+    }
+}
+
+/// Why a device list answer could not be used at all.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceListUnreadable {
+    #[error("Govee's device list answer has an unexpected shape")]
+    Envelope,
+    #[error("none of the {0} devices in Govee's device list could be read")]
+    EveryRow(usize),
+}
+
+/// A model name is logged only when it looks like one.
+fn loggable_sku(sku: &str) -> &str {
+    let plain = !sku.is_empty()
+        && sku.len() <= 16
+        && sku
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if plain {
+        sku
+    } else {
+        "unknown model"
+    }
+}
+
+fn unreadable_category_label(kind: &Option<DeviceCapabilityKind>) -> String {
+    match kind {
+        Some(DeviceCapabilityKind::Other(_)) | None => "unknown".to_string(),
+        Some(kind) => kind.to_string(),
+    }
+}
+
+/// Read Govee's device list one entry and one control at a time, so one this
+/// version cannot read costs that entry or control and nothing else.
+///
+/// A control that cannot be read is kept as a marker: the device has it, this
+/// version cannot offer it as sent. The controls an earlier list gave the
+/// device, and this one does not readably give it, stand in. An entry without
+/// a readable model, id, name, type or control list cannot be used at all: the
+/// device keeps its earlier description, and without one it is skipped.
+/// Nothing is guessed.
+fn read_device_list(
+    body: &JsonValue,
     earlier: Vec<HttpDeviceInfo>,
     fetched_at_ms: u64,
 ) -> anyhow::Result<DeviceListFetch> {
-    let mut list = DeviceListFetch {
-        fetched_at_ms,
-        devices: vec![],
-        unreadable: vec![],
-    };
-    let sent_devices = !entries.is_empty();
-    for entry in entries {
-        match from_json(entry.to_string()) {
-            Ok(device) => list.devices.push(device),
-            Err(err) => {
-                let text = |field: &str| entry[field].as_str().unwrap_or("unknown").to_string();
-                let known = earlier.iter().find(|d| entry["device"] == d.device);
-                log::warn!(
-                    "Cannot read {name} ({id} {sku}) in Govee's device list, {action}: {err:#}",
-                    name = text("deviceName"),
-                    id = text("device"),
-                    sku = text("sku"),
-                    action = match known {
-                        Some(_) => "keeping its earlier description",
-                        None => "skipping this device",
-                    }
-                );
-                list.unreadable.extend(known.cloned());
+    let reply = GetDevicesResponse::<JsonValue>::deserialize(body)
+        .map_err(|_| DeviceListUnreadable::Envelope)?;
+    check_reply(reply.code, &reply.message, !reply.data.is_empty()).map_err(|err| {
+        anyhow::Error::from(DeviceListUnreadable::Envelope).context(format!("{err:#}"))
+    })?;
+
+    let entries = reply.data;
+    let mut all_as_expected = true;
+    let mut read: Vec<anyhow::Result<HttpDeviceInfo>> = entries
+        .iter()
+        .map(|entry| {
+            from_json(entry.to_string())
+                .and_then(|info: HttpDeviceInfo| {
+                    anyhow::ensure!(
+                        !info.sku.trim().is_empty() && !info.device.trim().is_empty(),
+                        "the entry has no model or no id"
+                    );
+                    Ok(info)
+                })
+                .or_else(|err| {
+                    all_as_expected = false;
+                    parse_device_row(entry).ok_or(err)
+                })
+        })
+        .collect();
+    if !all_as_expected {
+        // An odd entry gives way to a readable one with the same id. Two odd
+        // ones that differ contradict each other, so neither can be trusted.
+        let mut claims: HashMap<String, HashSet<String>> = HashMap::new();
+        for info in read.iter().flatten() {
+            claims
+                .entry(info.device.clone())
+                .or_default()
+                .insert(serde_json::to_string(info)?);
+        }
+        for row in &mut read {
+            if matches!(row, Ok(info) if claims[&info.device].len() > 1
+                && info.lacks_unreadable_controls())
+            {
+                *row = Err(anyhow::anyhow!("another entry has the same id"));
             }
         }
     }
+
+    let mut list = DeviceListFetch {
+        fetched_at_ms,
+        devices: read.iter().flatten().cloned().collect(),
+        unreadable: vec![],
+        skipped_rows: 0,
+        saved_fallback: false,
+    };
     anyhow::ensure!(
-        !list.devices.is_empty() || !sent_devices,
-        "no entry in Govee's device list could be read"
+        !list.devices.is_empty() || entries.is_empty(),
+        DeviceListUnreadable::EveryRow(entries.len())
     );
+    for (entry, err) in entries
+        .iter()
+        .zip(&read)
+        .filter_map(|(entry, row)| Some((entry, row.as_ref().err()?)))
+    {
+        let text = |field: &str| entry[field].as_str().unwrap_or("unknown").to_string();
+        let has_id = |info: &&HttpDeviceInfo| entry["device"] == info.device;
+        let known = earlier
+            .iter()
+            .find(has_id)
+            .filter(|_| !list.devices.iter().any(|info| has_id(&info)));
+        log::warn!(
+            "Cannot read {name} ({id} {sku}) in Govee's device list, {action}: {err:#}",
+            name = text("deviceName"),
+            id = text("device"),
+            sku = text("sku"),
+            action = match known {
+                Some(_) => "keeping its earlier description",
+                None => "skipping this entry",
+            }
+        );
+        match known {
+            None => list.skipped_rows += 1,
+            Some(info)
+                if !list
+                    .unreadable
+                    .iter()
+                    .any(|seen| seen.device == info.device) =>
+            {
+                list.unreadable.push(info.clone());
+            }
+            Some(_) => {}
+        }
+    }
+
+    for info in &mut list.devices {
+        for known in &earlier {
+            if info.lacks_unreadable_controls() {
+                info.stand_in_from(known);
+            }
+        }
+    }
+
+    let mut warned = std::collections::BTreeSet::new();
+    for info in &list.devices {
+        for kind in info.unreadable_capabilities() {
+            let label = unreadable_category_label(&kind);
+            if warned.insert((loggable_sku(&info.sku), label.clone())) {
+                log::warn!(
+                    "Govee lists a control this version cannot read: model {}, control \
+                     type {label}. An earlier description of the control is used if there \
+                     is one; the device's other controls and all other devices keep \
+                     working. This will not clear up by waiting: please report the model.",
+                    loggable_sku(&info.sku)
+                );
+            }
+        }
+    }
     Ok(list)
+}
+
+fn parse_device_row(row: &JsonValue) -> Option<HttpDeviceInfo> {
+    let row = row.as_object()?;
+    let text = |name: &str| row.get(name).and_then(JsonValue::as_str);
+    let sku = text("sku").filter(|sku| !sku.trim().is_empty())?;
+    let device = text("device").filter(|device| !device.trim().is_empty())?;
+    let device_name = text("deviceName")?;
+    let device_type = DeviceType::deserialize(row.get("type")?).ok()?;
+    let capabilities = row
+        .get("capabilities")?
+        .as_array()?
+        .iter()
+        .map(|cap| {
+            DeviceCapability::deserialize(cap).unwrap_or_else(|_| {
+                let kind = cap
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|kind| kind.parse::<DeviceCapabilityKind>().ok());
+                DeviceCapability::unreadable(kind.as_ref())
+            })
+        })
+        .collect();
+    Some(HttpDeviceInfo {
+        sku: sku.to_string(),
+        device: device.to_string(),
+        device_name: device_name.to_string(),
+        device_type,
+        capabilities,
+    })
 }
 
 /// Versions before the fetch time cached the device list under another key.
@@ -1009,6 +1406,8 @@ fn legacy_device_list(cache: &sqlite_cache::Cache) -> Option<DeviceListFetch> {
         fetched_at_ms: LEGACY_DEVICE_LIST_FETCHED_AT_MS,
         devices,
         unreadable: vec![],
+        skipped_rows: 0,
+        saved_fallback: false,
     })
 }
 
@@ -1033,10 +1432,61 @@ pub struct HttpDeviceInfo {
 }
 
 impl HttpDeviceInfo {
+    /// Control type of each control Govee listed that this version could
+    /// not read; `None` where even the type was unreadable.
+    pub fn unreadable_capabilities(&self) -> Vec<Option<DeviceCapabilityKind>> {
+        self.capabilities
+            .iter()
+            .filter_map(DeviceCapability::unreadable_category)
+            .collect()
+    }
+
+    /// Whether a control could not be read and no earlier description of the
+    /// device stands in for it.
+    pub fn lacks_unreadable_controls(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|cap| cap.is_unreadable() && !cap.is_stood_in())
+    }
+
+    fn mark_stood_in(&mut self) {
+        for cap in &mut self.capabilities {
+            if cap.is_unreadable() {
+                cap.kind = DeviceCapabilityKind::Other(STOOD_IN_CAPABILITY_KIND.to_string());
+            }
+        }
+    }
+
+    /// Where this device has a control that could not be read, let an earlier
+    /// description of the same device supply every control this one does not
+    /// readably list. The markers stay, so none of this counts as a full
+    /// description: it never proves that a control is gone.
+    pub fn stand_in_from(&mut self, earlier: &HttpDeviceInfo) {
+        if !self
+            .capabilities
+            .iter()
+            .any(DeviceCapability::is_unreadable)
+            || earlier.lacks_unreadable_controls()
+            || (&earlier.device, &earlier.sku) != (&self.device, &self.sku)
+        {
+            return;
+        }
+        let missing: Vec<_> = earlier
+            .capabilities
+            .iter()
+            .filter(|cap| {
+                !cap.is_unreadable() && self.capability_by_instance(&cap.instance).is_none()
+            })
+            .cloned()
+            .collect();
+        self.mark_stood_in();
+        self.capabilities.extend(missing);
+    }
+
     pub fn capability_by_instance(&self, instance: &str) -> Option<&DeviceCapability> {
         self.capabilities
             .iter()
-            .find(|c| c.instance.eq_ignore_ascii_case(instance))
+            .find(|c| !c.is_unreadable() && c.instance.eq_ignore_ascii_case(instance))
     }
 
     pub fn supports_rgb(&self) -> bool {
@@ -1211,7 +1661,46 @@ pub struct DeviceCapability {
     pub event_state: Option<JsonValue>,
 }
 
+/// Kind of the marker that stands in for a control Govee listed and this
+/// version could not read. Its instance holds the control type, never a real
+/// instance name, so no lookup by instance or by kind mistakes it for a
+/// control.
+const UNREADABLE_CAPABILITY_KIND: &str = "gv2mqtt.unreadable_capability";
+/// The same marker on a device whose earlier description supplies the
+/// controls this version could not read now.
+const STOOD_IN_CAPABILITY_KIND: &str = "gv2mqtt.stood_in_capability";
+
 impl DeviceCapability {
+    pub(crate) fn unreadable(kind: Option<&DeviceCapabilityKind>) -> Self {
+        Self {
+            kind: DeviceCapabilityKind::Other(UNREADABLE_CAPABILITY_KIND.to_string()),
+            instance: unreadable_category_label(&kind.cloned()),
+            parameters: None,
+            alarm_type: None,
+            event_state: None,
+        }
+    }
+
+    pub fn is_unreadable(&self) -> bool {
+        matches!(&self.kind, DeviceCapabilityKind::Other(kind)
+            if kind == UNREADABLE_CAPABILITY_KIND || kind == STOOD_IN_CAPABILITY_KIND)
+    }
+
+    fn is_stood_in(&self) -> bool {
+        matches!(&self.kind, DeviceCapabilityKind::Other(kind) if kind == STOOD_IN_CAPABILITY_KIND)
+    }
+
+    /// For the marker of an unreadable control: its control type, if that
+    /// much could be read.
+    pub fn unreadable_category(&self) -> Option<Option<DeviceCapabilityKind>> {
+        self.is_unreadable().then(|| {
+            self.instance
+                .parse::<DeviceCapabilityKind>()
+                .ok()
+                .filter(|kind| !matches!(kind, DeviceCapabilityKind::Other(_)))
+        })
+    }
+
     pub fn enum_parameter_by_name(&self, name: &str) -> Option<u32> {
         self.parameters
             .as_ref()
@@ -1510,12 +1999,31 @@ fn http_status_failure_with_policy(
     body: &[u8],
     allow_sensitive: bool,
 ) -> anyhow::Error {
-    anyhow::anyhow!(http_status_failure_message_with_policy(
-        url,
+    HttpStatusFailure {
         status,
-        body,
-        allow_sensitive
-    ))
+        message: http_status_failure_message_with_policy(url, status, body, allow_sensitive),
+    }
+    .into()
+}
+
+/// A response whose HTTP status was not a success. Reads exactly as the
+/// message it carries; the status lets a caller tell a rejected key from an
+/// outage without parsing that message.
+#[derive(Error, Debug)]
+#[error("{message}")]
+pub struct HttpStatusFailure {
+    status: reqwest::StatusCode,
+    message: String,
+}
+
+impl HttpStatusFailure {
+    pub(crate) fn new(status: reqwest::StatusCode, message: String) -> Self {
+        Self { status, message }
+    }
+
+    pub fn status(&self) -> reqwest::StatusCode {
+        self.status
+    }
 }
 
 #[derive(Error, Debug)]
@@ -1526,6 +2034,10 @@ pub struct HttpRequestFailed {
 }
 
 impl HttpRequestFailed {
+    pub fn status(&self) -> reqwest::StatusCode {
+        self.status
+    }
+
     #[allow(unused)]
     pub fn from_err(err: &anyhow::Error) -> Option<&Self> {
         err.root_cause().downcast_ref::<Self>()
@@ -1746,6 +2258,8 @@ pub(crate) mod test {
             fetched_at_ms: 5,
             devices: vec![],
             unreadable: vec![],
+            skipped_rows: 0,
+            saved_fallback: false,
         };
         assert_eq!(
             or_legacy_device_list(Ok(fresh), &cache)
@@ -1754,6 +2268,790 @@ pub(crate) mod test {
             5,
             "a successful fetch wins over the earlier list"
         );
+    }
+
+    const UNREADABLE_CONTROL_LIST: &str =
+        include_str!("../test-data/list_devices_unreadable_control_synthetic.json");
+    const NEIGHBOUR_ID: &str = "AA:BB:CC:DD:EE:FF:00:11";
+    const AFFECTED_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+
+    /// Reads a list with no earlier description of any device.
+    fn parse_list(body: &JsonValue) -> anyhow::Result<DeviceListFetch> {
+        read_device_list(body, vec![], 1)
+    }
+
+    fn unreadable_controls(list: &DeviceListFetch) -> usize {
+        list.devices
+            .iter()
+            .map(|info| info.unreadable_capabilities().len())
+            .sum()
+    }
+
+    fn unreadable_control_list() -> JsonValue {
+        serde_json::from_str(UNREADABLE_CONTROL_LIST).unwrap()
+    }
+
+    /// The synthetic list as the bridge reads it: an untouched neighbour
+    /// and a device with one unreadable control. `control_type` replaces
+    /// the type Govee gives that control.
+    pub(crate) fn devices_with_an_unreadable_control(
+        control_type: Option<&str>,
+    ) -> (HttpDeviceInfo, HttpDeviceInfo) {
+        let mut list = unreadable_control_list();
+        if let Some(control_type) = control_type {
+            list["data"][1]["capabilities"][9]["type"] = json!(control_type);
+        }
+        let devices = parse_list(&list).unwrap().devices;
+        (
+            device(&devices, NEIGHBOUR_ID).clone(),
+            device(&devices, AFFECTED_ID).clone(),
+        )
+    }
+
+    fn device<'a>(devices: &'a [HttpDeviceInfo], id: &str) -> &'a HttpDeviceInfo {
+        devices
+            .iter()
+            .find(|info| info.device == id)
+            .unwrap_or_else(|| panic!("device {id} is listed"))
+    }
+
+    type ListReply = std::sync::Arc<std::sync::Mutex<(u16, String)>>;
+
+    /// A loopback stand-in for Govee's device list endpoint. The reply can
+    /// be swapped between requests; the counter says how many were made.
+    async fn device_list_server(
+        status: u16,
+        body: &str,
+    ) -> (
+        GoveeApiClient,
+        ListReply,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reply: ListReply =
+            std::sync::Arc::new(std::sync::Mutex::new((status, body.to_string())));
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let (served, received) = (reply.clone(), requests.clone());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                received.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let (status, body) = served.lock().unwrap().clone();
+                let head = format!(
+                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        (GoveeApiClient::new_for_test("key", url), reply, requests)
+    }
+
+    fn set_reply(reply: &ListReply, status: u16, body: &str) {
+        *reply.lock().unwrap() = (status, body.to_string());
+    }
+
+    /// What a version without the marked entry reads from the cache: the
+    /// current key and the key of earlier versions, nothing else.
+    fn list_an_earlier_version_reads(cache: &sqlite_cache::Cache) -> Option<usize> {
+        crate::cache::read_cached_value::<DeviceListFetch>(cache, "http-api", "device-list-fetch")
+            .map(|list| list.devices.len())
+            .or_else(|| legacy_device_list(cache).map(|list| list.devices.len()))
+    }
+
+    fn age_saved_list_past_its_refresh_interval(cache: &sqlite_cache::Cache) {
+        let topic = cache.topic("http-api").unwrap();
+        let entry = topic.get(PARTIAL_LIST_KEY).unwrap().unwrap();
+        let mut saved: SavedPartialList = serde_json::from_slice(&entry.data).unwrap();
+        saved.fetched_at_ms -= DEVICE_LIST_SOFT_TTL.as_millis() as u64 + 1;
+        topic
+            .set(
+                PARTIAL_LIST_KEY,
+                &serde_json::to_vec(&saved).unwrap(),
+                ONE_WEEK,
+            )
+            .unwrap();
+    }
+
+    fn make_fully_readable_list_an_hour_old(cache: &sqlite_cache::Cache) {
+        let topic = cache.topic("http-api").unwrap();
+        let saved = topic.get("device-list-fetch").unwrap().unwrap().data;
+        let mut saved: JsonValue = serde_json::from_slice(&saved).unwrap();
+        let fetched_at_ms = saved["result"]["Ok"]["fetched_at_ms"].as_u64().unwrap();
+        saved["result"]["Ok"]["fetched_at_ms"] = json!(fetched_at_ms - 3_600_000);
+        saved["expires"] = json!("2026-01-01T00:00:00Z");
+        topic
+            .set("device-list-fetch", saved.to_string().as_bytes(), ONE_WEEK)
+            .unwrap();
+    }
+
+    #[test]
+    fn one_unreadable_control_costs_that_control_and_nothing_else() {
+        let parsed = parse_list(&unreadable_control_list()).unwrap();
+        assert_eq!(parsed.skipped_rows, 0);
+        assert_eq!(unreadable_controls(&parsed), 1);
+        assert!(!parsed.is_fully_readable());
+        assert_eq!(parsed.devices.len(), 2);
+
+        let neighbour = device(&parsed.devices, NEIGHBOUR_ID);
+        assert_eq!(neighbour.device_name, "Fixture neighbour");
+        assert!(neighbour.unreadable_capabilities().is_empty());
+        assert_eq!(neighbour.capabilities.len(), 5);
+
+        let affected = device(&parsed.devices, AFFECTED_ID);
+        assert_eq!(affected.sku, "H9999");
+        assert_eq!(affected.device_name, "Fixture backlight");
+        assert_eq!(affected.device_type, DeviceType::Light);
+        assert_eq!(
+            affected.unreadable_capabilities(),
+            vec![Some(DeviceCapabilityKind::Toggle)],
+            "the control is marked with its type, not dropped"
+        );
+        // The nine controls around it are read as before.
+        for instance in ["powerSwitch", "gradientToggle", "brightness", "musicMode"] {
+            assert!(
+                affected.capability_by_instance(instance).is_some(),
+                "{instance}"
+            );
+        }
+        assert!(affected.supports_rgb());
+        assert_eq!(affected.get_color_temperature_range(), Some((2000, 9000)));
+        // Nothing of the unreadable control is offered under its own name,
+        // and its marker cannot be looked up as if it were a control.
+        assert!(affected.capability_by_instance("fixtureToggle").is_none());
+        assert!(affected
+            .capability_by_instance("devices.capabilities.toggle")
+            .is_none());
+        assert_eq!(
+            affected
+                .capabilities
+                .iter()
+                .filter(|cap| cap.kind == DeviceCapabilityKind::Toggle)
+                .count(),
+            1,
+            "only the readable toggle counts as a toggle"
+        );
+    }
+
+    #[test]
+    fn a_fully_readable_list_parses_exactly_as_before() {
+        for source in [
+            LIST_DEVICES_EXAMPLE,
+            LIST_DEVICES_EXAMPLE2,
+            include_str!("../test-data/list_devices_issue4.json"),
+        ] {
+            let typed: GetDevicesResponse = from_json(source).unwrap();
+            let parsed = parse_list(&serde_json::from_str(source).unwrap()).unwrap();
+            assert_eq!(parsed.skipped_rows, 0);
+            assert_eq!(unreadable_controls(&parsed), 0);
+            assert!(parsed.is_fully_readable());
+            assert_eq!(
+                serde_json::to_value(&parsed.devices).unwrap(),
+                serde_json::to_value(&typed.data).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_control_with_an_unreadable_type_is_marked_unknown() {
+        let mut list = unreadable_control_list();
+        list["data"][1]["capabilities"][9]["type"] = json!({"vendor": "free text"});
+        let parsed = parse_list(&list).unwrap();
+        let affected = device(&parsed.devices, AFFECTED_ID);
+        assert_eq!(affected.unreadable_capabilities(), vec![None]);
+        let marker = affected
+            .capabilities
+            .iter()
+            .find(|cap| cap.is_unreadable())
+            .unwrap();
+        assert_eq!(
+            marker.instance, "unknown",
+            "no vendor text is carried along"
+        );
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_identified_is_skipped_and_nothing_is_guessed() {
+        for (field, value) in [
+            ("device", JsonValue::Null),
+            ("device", json!("")),
+            ("device", json!(17)),
+            ("sku", JsonValue::Null),
+            ("sku", json!(["H9999"])),
+            ("deviceName", json!({"en": "Backlight"})),
+            ("deviceName", JsonValue::Null),
+            ("type", json!(3)),
+            ("type", JsonValue::Null),
+            ("capabilities", json!("none")),
+        ] {
+            let mut list = unreadable_control_list();
+            list["data"][1][field] = value.clone();
+            let parsed = parse_list(&list).unwrap();
+            assert_eq!(parsed.skipped_rows, 1, "{field}={value}");
+            assert_eq!(parsed.devices.len(), 1, "{field}={value}");
+            assert_eq!(parsed.devices[0].device, NEIGHBOUR_ID);
+        }
+
+        for field in ["capabilities", "deviceName", "type"] {
+            let mut list = unreadable_control_list();
+            list["data"][1].as_object_mut().unwrap().remove(field);
+            assert_eq!(parse_list(&list).unwrap().skipped_rows, 1, "{field}");
+        }
+
+        // Every field has the expected type here, but one is blank.
+        for field in ["device", "sku"] {
+            let mut blank = device_entry("lamp");
+            blank[field] = json!(" ");
+            let list = parse_list(&device_list_reply(&[blank, device_entry("fan")])).unwrap();
+            assert_eq!(list.skipped_rows, 1, "{field}");
+            assert_eq!(ids(&list.devices), vec!["fan"], "{field}");
+        }
+    }
+
+    #[test]
+    fn an_odd_entry_gives_way_to_a_readable_one_with_its_id() {
+        let mut list = unreadable_control_list();
+        list["data"][0]["device"] = json!(AFFECTED_ID);
+        let parsed = parse_list(&list).unwrap();
+        assert_eq!(parsed.skipped_rows, 1);
+        assert_eq!(ids(&parsed.devices), vec![AFFECTED_ID]);
+        assert_eq!(parsed.devices[0].device_name, "Fixture neighbour");
+
+        // Two odd entries that differ: neither is trusted.
+        let mut list = unreadable_control_list();
+        let mut other = list["data"][1].clone();
+        other["deviceName"] = json!("Another name");
+        list["data"].as_array_mut().unwrap().push(other);
+        let parsed = parse_list(&list).unwrap();
+        assert_eq!(parsed.skipped_rows, 2);
+        assert_eq!(ids(&parsed.devices), vec![NEIGHBOUR_ID]);
+    }
+
+    #[test]
+    fn a_list_with_no_readable_device_is_a_failure_and_an_empty_list_is_not() {
+        let mut list = unreadable_control_list();
+        for row in list["data"].as_array_mut().unwrap() {
+            row["device"] = JsonValue::Null;
+        }
+        let err = parse_list(&list).err().expect("no device is readable");
+        assert_eq!(
+            err.downcast_ref::<DeviceListUnreadable>(),
+            Some(&DeviceListUnreadable::EveryRow(2))
+        );
+        assert_eq!(DeviceListFailure::of(&err), DeviceListFailure::Unreadable);
+        assert!(
+            !format!("{err:#}").contains("Fixture"),
+            "the reason names no device"
+        );
+
+        let empty = parse_list(&json!({"code": 200, "message": "success", "data": []}))
+            .expect("an account without devices is a valid answer");
+        assert!(empty.devices.is_empty());
+        assert_eq!(empty.skipped_rows, 0);
+    }
+
+    #[test]
+    fn an_answer_without_a_success_code_or_a_device_array_is_no_list() {
+        for body in [
+            json!({"code": 500, "message": "busy", "data": []}),
+            json!({"code": 0, "message": "success", "data": unreadable_control_list()["data"]}),
+            json!({"message": "success", "data": []}),
+            json!({"code": 200, "message": null, "data": []}),
+            json!({"code": 200, "message": "success", "data": {"sku": "H9999"}}),
+            json!({"code": 200, "message": "success"}),
+            json!(["H9999"]),
+        ] {
+            let err = parse_list(&body)
+                .err()
+                .unwrap_or_else(|| panic!("{body} is not a device list"));
+            assert_eq!(
+                err.downcast_ref::<DeviceListUnreadable>(),
+                Some(&DeviceListUnreadable::Envelope),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_name_is_logged_only_when_it_looks_like_one() {
+        assert_eq!(loggable_sku("H66A1"), "H66A1");
+        for text in [
+            "",
+            "H66A1 in the living room",
+            "<script>",
+            "H66A1\nINFO forged",
+        ] {
+            assert_eq!(loggable_sku(text), "unknown model", "{text:?}");
+        }
+        assert_eq!(
+            unreadable_category_label(&Some(DeviceCapabilityKind::Other(
+                "vendor free text".to_string()
+            ))),
+            "unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_with_an_unreadable_control_is_used_and_saved_apart() {
+        let cache = fresh_cache();
+        let (client, reply, requests) = device_list_server(200, UNREADABLE_CONTROL_LIST).await;
+
+        let live = client.device_list_through(&cache).await.unwrap();
+        assert!(!live.saved_fallback);
+        assert!(live.fetched_at_ms > 0);
+        assert_eq!(live.devices.len(), 2);
+        assert_eq!(
+            device(&live.devices, AFFECTED_ID).unreadable_capabilities(),
+            vec![Some(DeviceCapabilityKind::Toggle)]
+        );
+        assert_eq!(
+            list_an_earlier_version_reads(&cache),
+            None,
+            "an earlier version finds no list it could take for a complete one"
+        );
+
+        // Within the refresh interval the list is not fetched again.
+        let again = client.device_list_through(&cache).await.unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(again.fetched_at_ms, live.fetched_at_ms);
+        assert_eq!(
+            device(&again.devices, AFFECTED_ID).unreadable_capabilities(),
+            vec![Some(DeviceCapabilityKind::Toggle)]
+        );
+
+        // Later, Govee's API is down and the bridge restarts: nothing is in
+        // memory, and the saved list is past its refresh interval.
+        age_saved_list_past_its_refresh_interval(&cache);
+        set_reply(&reply, 503, "{}");
+        let fallback = client.device_list_through(&cache).await.unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(fallback.saved_fallback);
+        assert_eq!(
+            fallback.fetched_at_ms, LEGACY_DEVICE_LIST_FETCHED_AT_MS,
+            "a saved list neither starts nor confirms a removal"
+        );
+        assert_eq!(fallback.devices.len(), 2);
+        let affected = device(&fallback.devices, AFFECTED_ID);
+        assert_eq!(
+            affected.unreadable_capabilities(),
+            vec![Some(DeviceCapabilityKind::Toggle)],
+            "the control stays marked across the restart"
+        );
+        assert!(affected.capability_by_instance("powerSwitch").is_some());
+        assert!(affected.capability_by_instance("fixtureToggle").is_none());
+    }
+
+    /// The unreadable control sits between two readable ones. Restored from
+    /// the saved list, the device equals the one that was fetched, so reading
+    /// it again is no change that Home Assistant would have to hear about.
+    #[tokio::test]
+    async fn a_saved_list_gives_back_the_devices_it_was_made_from() {
+        let cache = fresh_cache();
+        let mut list = unreadable_control_list();
+        list["data"][1]["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .swap(2, 9);
+        let (client, reply, _requests) = device_list_server(200, &list.to_string()).await;
+        let live = client.device_list_through(&cache).await.unwrap();
+        assert!(device(&live.devices, AFFECTED_ID).capabilities[2].is_unreadable());
+        let devices = |list: &DeviceListFetch| serde_json::to_value(&list.devices).unwrap();
+        let again = client.device_list_through(&cache).await.unwrap();
+        assert_eq!(devices(&again), devices(&live));
+
+        age_saved_list_past_its_refresh_interval(&cache);
+        set_reply(&reply, 503, "{}");
+        let fallback = client.device_list_through(&cache).await.unwrap();
+        assert_eq!(devices(&fallback), devices(&live));
+    }
+
+    #[tokio::test]
+    async fn without_any_saved_list_a_failing_endpoint_is_still_an_error() {
+        for (status, body, expected) in [
+            (503, "{}", DeviceListFailure::Unavailable),
+            (401, "{}", DeviceListFailure::KeyRejected(401)),
+            (
+                200,
+                r#"{"code":200,"message":"success","data":[{"sku":null}]}"#,
+                DeviceListFailure::Unreadable,
+            ),
+        ] {
+            let cache = fresh_cache();
+            let (client, _reply, _requests) = device_list_server(status, body).await;
+            let err = client
+                .device_list_through(&cache)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("status {status} is not a list"));
+            assert_eq!(DeviceListFailure::of(&err), expected, "status {status}");
+            // Started again at once, the bridge does not ask Govee again and
+            // must not name a cause it no longer knows.
+            let again = client.device_list_through(&cache).await.err().unwrap();
+            assert_eq!(
+                DeviceListFailure::of(&again),
+                DeviceListFailure::FailedMomentsAgo,
+                "status {status}"
+            );
+            assert_eq!(list_an_earlier_version_reads(&cache), None);
+            assert!(
+                saved_partial_list(&cache, false).is_none(),
+                "a failed answer saves nothing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_with_a_skipped_entry_is_used_and_saved_apart() {
+        let cache = fresh_cache();
+        let mut list = unreadable_control_list();
+        list["data"][1]["device"] = JsonValue::Null;
+        let (client, reply, _requests) = device_list_server(200, &list.to_string()).await;
+
+        let live = client.device_list_through(&cache).await.unwrap();
+        assert_eq!(live.skipped_rows, 1);
+        assert_eq!(live.devices.len(), 1);
+        assert_eq!(list_an_earlier_version_reads(&cache), None);
+
+        // Restarted while Govee is down, the bridge still has the device it
+        // could read, and the list says nothing about the other one.
+        age_saved_list_past_its_refresh_interval(&cache);
+        set_reply(&reply, 503, "{}");
+        let fallback = client.device_list_through(&cache).await.unwrap();
+        assert!(fallback.saved_fallback);
+        assert_eq!(ids(&fallback.devices), vec![NEIGHBOUR_ID]);
+        assert_eq!(fallback.fetched_at_ms, LEGACY_DEVICE_LIST_FETCHED_AT_MS);
+    }
+
+    /// The device has an earlier, fully readable description. When only one
+    /// of its controls becomes unreadable, what Govee sends now counts.
+    #[tokio::test]
+    async fn one_unreadable_control_does_not_bring_back_an_earlier_description() {
+        let cache = fresh_cache();
+        let mut list = unreadable_control_list();
+        let odd_control = list["data"][1]["capabilities"][9].take();
+        list["data"][1]["capabilities"][9] = list["data"][1]["capabilities"][1].clone();
+        list["data"][1]["deviceName"] = json!("Earlier name");
+        let (client, reply, _requests) = device_list_server(200, &list.to_string()).await;
+        assert!(client
+            .device_list_through(&cache)
+            .await
+            .unwrap()
+            .is_fully_readable());
+        expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+
+        list["data"][1]["capabilities"][9] = odd_control;
+        list["data"][1]["deviceName"] = json!("Current name");
+        set_reply(&reply, 200, &without_code(list).to_string());
+        let live = client.device_list_through(&cache).await.unwrap();
+        assert!(live.unreadable.is_empty());
+        assert_eq!(live.skipped_rows, 0);
+        let affected = device(&live.devices, AFFECTED_ID);
+        assert_eq!(affected.device_name, "Current name");
+        assert_eq!(
+            affected.unreadable_capabilities(),
+            vec![Some(DeviceCapabilityKind::Toggle)]
+        );
+        assert!(affected.capability_by_instance("powerSwitch").is_some());
+    }
+
+    #[tokio::test]
+    async fn an_earlier_description_never_enters_the_fully_readable_list() {
+        let cache = fresh_cache();
+        let server = ReplyServer::new().await;
+        server.reply(
+            DEVICES,
+            device_list_reply(&[device_entry("lamp"), device_entry("fan")]),
+        );
+        let complete = server.client.device_list_through(&cache).await.unwrap();
+        expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+
+        server.reply(
+            DEVICES,
+            device_list_reply(&[unreadable_entry("lamp"), device_entry("fan")]),
+        );
+        let live = server.client.device_list_through(&cache).await.unwrap();
+        assert_eq!(ids(&live.unreadable), vec!["lamp"]);
+        let kept: DeviceListFetch =
+            crate::cache::read_cached_value(&cache, "http-api", "device-list-fetch").unwrap();
+        assert_eq!(ids(&kept.devices), vec!["lamp", "fan"]);
+        assert!(kept.unreadable.is_empty());
+        assert_eq!(kept.fetched_at_ms, complete.fetched_at_ms);
+
+        // Once the fully readable list is gone, the description saved with
+        // the partial one still stands in.
+        cache
+            .topic("http-api")
+            .unwrap()
+            .delete("device-list-fetch")
+            .unwrap();
+        for _ in 0..2 {
+            age_saved_list_past_its_refresh_interval(&cache);
+            let later = server.client.device_list_through(&cache).await.unwrap();
+            assert_eq!(ids(&later.devices), vec!["fan"]);
+            assert_eq!(ids(&later.unreadable), vec!["lamp"]);
+            assert_eq!(later.unreadable[0].sku, "H6001");
+        }
+    }
+
+    /// The fully readable list does not know the lamp's newest control or name.
+    /// A later list does, although its fan is odd, and that one counts when the
+    /// lamp becomes unreadable in turn, in part or as a whole.
+    #[tokio::test]
+    async fn the_newest_earlier_description_stands_in() {
+        let cache = fresh_cache();
+        let brightness = unreadable_control_list()["data"][1]["capabilities"][2].clone();
+        let mut lamp = device_entry("lamp");
+        let server = ReplyServer::new().await;
+        server.reply(
+            DEVICES,
+            device_list_reply(&[lamp.clone(), device_entry("fan")]),
+        );
+        server.client.device_list_through(&cache).await.unwrap();
+        make_fully_readable_list_an_hour_old(&cache);
+
+        lamp["deviceName"] = json!("New name");
+        lamp["capabilities"] = json!([brightness]);
+        let mut odd_control = lamp.clone();
+        odd_control["capabilities"][0]["parameters"] = json!("odd");
+        for (entry, unusable) in [
+            (lamp, false),
+            (odd_control, false),
+            (unreadable_entry("lamp"), true),
+        ] {
+            server.reply(
+                DEVICES,
+                device_list_reply(&[entry, unreadable_entry("fan"), device_entry("other")]),
+            );
+            let list = server.client.device_list_through(&cache).await.unwrap();
+            let lamp = device(
+                if unusable {
+                    &list.unreadable
+                } else {
+                    &list.devices
+                },
+                "lamp",
+            );
+            assert_eq!(lamp.device_name, "New name");
+            assert!(lamp.supports_brightness());
+            age_saved_list_past_its_refresh_interval(&cache);
+        }
+    }
+
+    /// An earlier version ran in between and saved a newer fully readable list,
+    /// without touching the partly readable one it does not know.
+    #[tokio::test]
+    async fn an_older_partly_readable_list_does_not_hide_a_newer_full_one() {
+        let cache = fresh_cache();
+        let brightness = unreadable_control_list()["data"][1]["capabilities"][2].clone();
+        let list = |fetched_at_ms, capabilities: &[&JsonValue]| {
+            let mut lamp = device_entry("lamp");
+            lamp["capabilities"] = json!(capabilities);
+            DeviceListFetch {
+                fetched_at_ms,
+                devices: vec![serde_json::from_value(lamp).unwrap()],
+                unreadable: vec![],
+                skipped_rows: 0,
+                saved_fallback: false,
+            }
+        };
+        save_partial_list(&cache, &list(5, &[]));
+        cache_get_inner(
+            &cache,
+            SceneCatalogFixture::options("http-api", "device-list-fetch"),
+            async { Ok(CacheComputeResult::Value(list(7, &[&brightness]))) },
+        )
+        .await
+        .unwrap();
+        assert!(earlier_devices(&cache)[0].supports_brightness());
+    }
+
+    #[test]
+    fn an_entry_beside_a_readable_one_with_the_same_id_changes_nothing() {
+        let earlier: HttpDeviceInfo = serde_json::from_value(device_entry("lamp")).unwrap();
+        let reply = device_list_reply(&[device_entry("lamp"), unreadable_entry("lamp")]);
+        let list = read_device_list(&reply, vec![earlier.clone()], 1).unwrap();
+        assert_eq!(ids(&list.devices), vec!["lamp"]);
+        assert!(list.unreadable.is_empty());
+        assert!(!list.is_fully_readable());
+
+        // An unrelated odd device changes nothing for two readable entries.
+        let mut odd = device_entry("fan");
+        odd["capabilities"] = json!([null]);
+        let mut other = device_entry("lamp");
+        other["deviceName"] = json!("Another lamp");
+        let reply = device_list_reply(&[device_entry("lamp"), other, odd.clone()]);
+        let list = read_device_list(&reply, vec![earlier.clone()], 1).unwrap();
+        assert_eq!(ids(&list.devices), vec!["lamp", "lamp", "fan"]);
+        assert_eq!(list.devices[1].device_name, "Another lamp");
+        assert!(list.unreadable.is_empty());
+        assert_eq!(list.skipped_rows, 0);
+
+        // Two odd entries that contradict each other leave one earlier
+        // description; the same odd entry sent twice is still that device.
+        let mut odd_lamp = odd.clone();
+        odd_lamp["device"] = json!("lamp");
+        let mut contradiction = odd_lamp.clone();
+        contradiction["deviceName"] = json!("Another lamp");
+        let entries = [device_entry("fan"), odd_lamp.clone(), contradiction];
+        let list = read_device_list(&device_list_reply(&entries), vec![earlier], 1).unwrap();
+        assert_eq!(ids(&list.devices), vec!["fan"]);
+        assert_eq!(ids(&list.unreadable), vec!["lamp"]);
+        assert_eq!(list.skipped_rows, 0);
+        let entries = [device_entry("fan"), odd_lamp.clone(), odd_lamp];
+        let list = read_device_list(&device_list_reply(&entries), vec![], 1).unwrap();
+        assert_eq!(ids(&list.devices), vec!["fan", "lamp", "lamp"]);
+        assert_eq!(list.skipped_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn the_last_fully_readable_list_is_kept_and_the_newest_is_served() {
+        let cache = fresh_cache();
+        let complete: GetDevicesResponse = from_json(LIST_DEVICES_EXAMPLE).unwrap();
+        let complete_len = complete.data.len();
+        // A fully readable list from an earlier fetch, past its refresh
+        // interval.
+        cache_get_inner(
+            &cache,
+            CacheGetOptions {
+                topic: "http-api",
+                key: "device-list-fetch",
+                soft_ttl: DEVICE_LIST_SOFT_TTL,
+                hard_ttl: ONE_WEEK,
+                negative_ttl: Duration::from_secs(60),
+                allow_stale: true,
+            },
+            async {
+                Ok(CacheComputeResult::WithTtl(
+                    DeviceListFetch {
+                        fetched_at_ms: 7,
+                        devices: complete.data,
+                        unreadable: vec![],
+                        skipped_rows: 0,
+                        saved_fallback: false,
+                    },
+                    Duration::ZERO,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+
+        // Govee now lists a control this version cannot read: that list is
+        // used, and the fully readable copy stays where earlier versions
+        // read it.
+        let (client, reply, _requests) = device_list_server(200, UNREADABLE_CONTROL_LIST).await;
+        let live = client.device_list_through(&cache).await.unwrap();
+        assert_eq!(live.devices.len(), 2);
+        assert_eq!(list_an_earlier_version_reads(&cache), Some(complete_len));
+
+        // During an outage the newer, marked list is served, not the older
+        // fully readable one.
+        age_saved_list_past_its_refresh_interval(&cache);
+        set_reply(&reply, 503, "{}");
+        let outage = client.device_list_through(&cache).await.unwrap();
+        assert!(outage.saved_fallback);
+        assert_eq!(outage.fetched_at_ms, LEGACY_DEVICE_LIST_FETCHED_AT_MS);
+        assert_eq!(
+            serde_json::to_value(&outage.devices).unwrap(),
+            serde_json::to_value(&live.devices).unwrap()
+        );
+        assert_eq!(list_an_earlier_version_reads(&cache), Some(complete_len));
+
+        // Without the marked one, the fully readable copy is the newest.
+        forget_partial_list(&cache);
+        expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+        let outage = client.device_list_through(&cache).await.unwrap();
+        assert_eq!(outage.fetched_at_ms, 7);
+        assert_eq!(outage.devices.len(), complete_len);
+    }
+
+    /// Govee sent every control of the device before, and now sends one in a
+    /// form this version cannot read. Its earlier description stands in for
+    /// that control only, also after a restart during an outage, and the
+    /// device never counts as fully described.
+    #[tokio::test]
+    async fn an_earlier_description_stands_in_for_an_unreadable_control() {
+        let cache = fresh_cache();
+        let mut list = unreadable_control_list();
+        list["data"][1]["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(9);
+        let (client, reply, _requests) = device_list_server(200, &list.to_string()).await;
+        let earlier = client.device_list_through(&cache).await.unwrap();
+        let earlier = device(&earlier.devices, AFFECTED_ID).clone();
+        assert!(earlier.unreadable_capabilities().is_empty());
+
+        list["data"][1]["deviceName"] = json!("Current name");
+        list["data"][1]["capabilities"][2]["parameters"] = json!("odd");
+        list["data"][1]["capabilities"][1]["instance"] = json!("anotherToggle");
+        set_reply(&reply, 200, &list.to_string());
+        make_fully_readable_list_an_hour_old(&cache);
+        let live = client.device_list_through(&cache).await.unwrap();
+        age_saved_list_past_its_refresh_interval(&cache);
+        set_reply(&reply, 503, "{}");
+        let restarted = client.device_list_through(&cache).await.unwrap();
+        for list in [&live, &restarted] {
+            assert!(!list.is_fully_readable());
+            let info = device(&list.devices, AFFECTED_ID);
+            assert_eq!(info.device_name, "Current name");
+            assert_eq!(
+                info.unreadable_capabilities(),
+                vec![Some(DeviceCapabilityKind::Range)]
+            );
+            assert!(!info.lacks_unreadable_controls());
+            for instance in ["brightness", "gradientToggle"] {
+                assert_eq!(
+                    serde_json::to_value(info.capability_by_instance(instance)).unwrap(),
+                    serde_json::to_value(earlier.capability_by_instance(instance)).unwrap(),
+                    "{instance}"
+                );
+            }
+            assert!(info.capability_by_instance("anotherToggle").is_some());
+            assert_eq!(info.capabilities.len(), 11, "nothing is listed twice");
+        }
+        assert_eq!(list_an_earlier_version_reads(&cache), Some(2));
+
+        // Another model's description, or one that lacks a control itself,
+        // is no help.
+        let (_, affected) = devices_with_an_unreadable_control(None);
+        for change in [
+            |info: &mut HttpDeviceInfo| info.sku = "H6001".to_string(),
+            |info: &mut HttpDeviceInfo| info.device = NEIGHBOUR_ID.to_string(),
+            |info: &mut HttpDeviceInfo| info.capabilities.push(DeviceCapability::unreadable(None)),
+        ] {
+            let (mut info, mut other) = (affected.clone(), earlier.clone());
+            change(&mut other);
+            info.stand_in_from(&other);
+            assert!(info.lacks_unreadable_controls());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fully_readable_list_replaces_the_marked_one() {
+        let cache = fresh_cache();
+        let (client, reply, _requests) = device_list_server(200, UNREADABLE_CONTROL_LIST).await;
+        client.device_list_through(&cache).await.unwrap();
+        assert!(saved_partial_list(&cache, false).is_some());
+
+        // The control becomes readable (or a newer version reads it).
+        let mut list = unreadable_control_list();
+        list["data"][1]["capabilities"][9]["parameters"] =
+            list["data"][1]["capabilities"][1]["parameters"].clone();
+        set_reply(&reply, 200, &list.to_string());
+        age_saved_list_past_its_refresh_interval(&cache);
+        let live = client.device_list_through(&cache).await.unwrap();
+        assert!(device(&live.devices, AFFECTED_ID)
+            .unreadable_capabilities()
+            .is_empty());
+        assert_eq!(list_an_earlier_version_reads(&cache), Some(2));
+        assert!(saved_partial_list(&cache, false).is_none());
     }
 
     #[derive(Debug, Deserialize)]
@@ -2760,8 +4058,11 @@ pub(crate) mod test {
         server.client.device_list_through(&cache).await.unwrap();
 
         // Twice, because the second list replaces the one that had the lamp.
-        for _ in 0..2 {
+        for asked_before in [false, true] {
             expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+            if asked_before {
+                age_saved_list_past_its_refresh_interval(&cache);
+            }
             server.reply(
                 DEVICES,
                 device_list_reply(&[
@@ -2778,6 +4079,7 @@ pub(crate) mod test {
 
         // A device that Govee no longer lists is not kept.
         expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+        age_saved_list_past_its_refresh_interval(&cache);
         server.reply(DEVICES, device_list_reply(&[device_entry("fan")]));
         let list = server.client.device_list_through(&cache).await.unwrap();
         assert_eq!(ids(&list.devices), vec!["fan"]);
