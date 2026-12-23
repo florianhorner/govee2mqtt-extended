@@ -1,0 +1,126 @@
+== broker connect time limit and link watch - local checks 2026-12-22 ==
+Run in a rust:latest container against the tree of commit c717f4a (tree b624bb6dfaf8).
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 611 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.66s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 612 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.13s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+The suite had 599 tests before this change (cargo test --all on upstream main); 12 are new.
+The 12 mqtt_link tests were then run 10 more times in the same container: 12 passed each time.
+
+== new tests (cargo test --all, default features) ==
+test service::mqtt_link::tests::a_refused_login_counts_as_a_failed_attempt ... ok
+test service::mqtt_link::tests::an_answer_that_comes_after_the_time_limit_does_not_spoil_the_next_attempt ... ok
+test service::mqtt_link::tests::connects_when_the_broker_answers_after_silent_attempts ... ok
+test service::mqtt_link::tests::finds_a_broker_that_starts_between_two_attempts ... ok
+test service::mqtt_link::tests::gives_up_after_the_attempt_limit ... ok
+test service::mqtt_link::tests::settings_the_library_refuses_fail_at_once ... ok
+test service::mqtt_link::tests::silent_broker_is_a_failed_attempt_not_a_hang ... ok
+test service::mqtt_link::tests::watch_fails_when_the_link_stays_down_and_silent ... ok
+test service::mqtt_link::tests::watch_fires_when_the_library_ends_its_loop_after_a_protocol_error ... ok
+test service::mqtt_link::tests::watch_is_not_restarted_by_repeated_disconnects_or_refused_logins ... ok
+test service::mqtt_link::tests::watch_passes_events_through_and_stops_the_clock_on_a_successful_connect ... ok
+test service::mqtt_link::tests::watch_reports_a_closed_channel ... ok
+
+== reproduction on the code before the change ==
+Two scenarios through spawn_hass_integration on upstream main as it was before this change, against a
+scripted broker on a loopback port. These were scratch tests; they are not part of the change.
+1: the broker accepts the connection and never answers. 2: the broker is down, and starts 0.5 s into the retries.
+REPRO r1 HUNG: no result for 25 s, broker accepted 1 connection(s)
+REPRO r2 HUNG: no result for 25 s although the broker is up
+REPRO r2 broker accepted 2 connection(s)
+The same scenario 2 with this change:
+REPRO r2 returned Ok after 2.0s
+REPRO r2 broker accepted 1 connection(s)
+
+== the binary against a broker that accepts and never answers ==
+A socket listener on 127.0.0.1:18830 that accepts connections and sends nothing; then, in debug builds of
+upstream main before this change and with this change:
+RUST_LOG=govee=info timeout 40 ./target/debug/govee serve --mqtt-host 127.0.0.1 --mqtt-port 18830 --http-port 18056
+-- before:
+[2026-12-23T03:37:48 INFO  govee::commands::serve] Devices returned from Govee's APIs
+[2026-12-23T03:37:48 INFO  govee::service::hass] Attempting connection to mqtt broker 127.0.0.1:18830...
+   govee exit status 124 (124 = ended by the 40 s timeout)
+   listener: 1 connection(s) accepted
+-- with the change:
+[2026-12-23T04:17:02 INFO  govee::commands::serve] Devices returned from Govee's APIs
+[2026-12-23T04:17:02 INFO  govee::service::mqtt_link] Attempting connection to mqtt broker 127.0.0.1:18830...
+[2026-12-23T04:17:12 ERROR govee::service::mqtt_link] Failed to connect to mqtt broker 127.0.0.1:18830: the broker did not answer within 10 s
+[2026-12-23T04:17:14 INFO  govee::service::mqtt_link] Attempting connection to mqtt broker 127.0.0.1:18830...
+[2026-12-23T04:17:24 ERROR govee::service::mqtt_link] Failed to connect to mqtt broker 127.0.0.1:18830: the broker did not answer within 10 s
+[2026-12-23T04:17:26 INFO  govee::service::mqtt_link] Attempting connection to mqtt broker 127.0.0.1:18830...
+   govee exit status 124 (124 = ended by the 40 s timeout)
+   listener: 3 connection(s) accepted
+
+== what the client of the old retry loop does in scenario 2 ==
+One client for all attempts, as before the change, with the same broker and a 2 s pause between attempts:
++0.0s attempt 1
++0.0s attempt 1 failed: IO error: Connection refused (os error 111)
++1.0s subscriber event Connected(CONNACK code 0: Connection Accepted.)
++1.0s subscriber event Disconnected(REASON code 0: Success)
++1.0s subscriber channel CLOSED (the library's loop has ended)
++2.0s attempt 2
++8.0s attempt 2 still waiting; the probe stops waiting after 8 s
+the broker accepted 2 connections (the one at +1.0 s and the one at +2.0 s)
+The library's own reconnect thread completes the connection at +1.0 s, between two attempts. The client then
+disconnects itself and its loop ends, so the attempt at +2.0 s waits for an answer nobody reads.
+
+== library behaviour after a session is lost (scratch probes, same broker) ==
+broker closes the connection and answers again:  Disconnected, then Connected 1.0 s later
+broker refuses the login once (code 3 or 5):     Connected(refused) and Disconnected at +1.0 s, Connected(accepted) at +2.0 s
+broker port refuses for 6 s, then returns:        Connected as soon as the port is open again
+established connection stops answering:           Disconnected at +9 s (keep-alive 5 s), Connected 1 s later
+broker accepts and never answers (keep-alive 5 s): Disconnected every 6 s for the 24 s observed, no Connected, no end
+broker answers the reconnect with CONNACK code 6:  Connected(code 6) and Disconnected at +1.0 s, then nothing in the 8 s
+                                                    observed (reconnect delay 1 s): the broker saw 2 connections and no
+                                                    third although it was healthy
+the reconnect is answered with the bytes 00 00:    the test watch_fires_when_the_library_ends_its_loop_after_a_protocol_error:
+                                                    2 connections, no third and no Connected in the 4 s its link watch waits
+a subscribe right after a refused CONNACK:         fails at once with MOSQ_ERR_NO_CONN
+
+== negative controls ==
+Each variant replaces src/service/mqtt_link.rs in a tree with this change and runs `cargo test --all mqtt_link`.
+A: the loop as it was before the change (one client for all attempts, no time limit). 5 of the 12 fail:
+   silent_broker_is_a_failed_attempt_not_a_hang, connects_when_the_broker_answers_after_silent_attempts,
+   gives_up_after_the_attempt_limit, finds_a_broker_that_starts_between_two_attempts,
+   an_answer_that_comes_after_the_time_limit_does_not_spoil_the_next_attempt.
+   Four of the five fail with 'connect_to_broker did not finish within N s' (N is 10, and 15 for the late-broker test);
+   the fifth fails an assertion.
+B: a time limit on the connect, but one client kept for all attempts. 4 of the 12 fail:
+   finds_a_broker_that_starts_between_two_attempts, an_answer_that_comes_after_the_time_limit_does_not_spoil_the_next_attempt,
+   gives_up_after_the_attempt_limit, silent_broker_is_a_failed_attempt_not_a_hang.
+   The first two are the ones that need a new client for each attempt; the last two also check the failure text.
+C1: LinkWatch without its deadline. 3 of the 12 fail: watch_fails_when_the_link_stays_down_and_silent,
+   watch_is_not_restarted_by_repeated_disconnects_or_refused_logins,
+   watch_fires_when_the_library_ends_its_loop_after_a_protocol_error.
+C2: LinkWatch that restarts its clock on every event. 1 of the 12 fails:
+   watch_is_not_restarted_by_repeated_disconnects_or_refused_logins.
+
+== not covered ==
+The time limit bounds the wait for the CONNACK. libmosquitto's blocking TCP connect, name lookup included,
+still runs inside the first poll of each attempt, and only the operating system ends it (a refused or
+unreachable address returns within seconds; a dropped SYN takes about two minutes).
+The 10 minute LINK_DOWN_LIMIT is not run in real time; the tests use limits of 0.3 to 4 s.

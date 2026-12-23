@@ -1,0 +1,116 @@
+== keep waiting for a broker that is away - local checks 2026-12-23 ==
+One commit on top of pull request 88. The checks ran against src/ as committed here (tree b8dcdb458229), on x86_64
+Linux with rustc 1.99.0 (b940084d7 2026-09-28). Test credentials only, no Govee account. Everything ran on
+loopback addresses or in an isolated container network without internet access.
+
+== checks ==
+$ cargo fmt --all -- --check                                  exit 0
+$ cargo build --locked --all                                  exit 0
+$ cargo clippy --locked --all -- -D warnings                  exit 0
+$ cargo clippy --locked --all --all-features -- -D warnings   exit 0
+$ cargo test --locked --all -- --show-output                  exit 0, 624 passed
+$ cargo test --locked --all --all-features -- --show-output   exit 0, 625 passed
+$ python3 -B -m unittest scripts/test_live_2fa.py             exit 0, 22 passed
+Pull request 88 alone: 611 and 612 passed. Its five link-watch tests are gone, 18 tests are new.
+
+== the real program ==
+Release builds of main (d0504671), pull request 88 (04d16caa) and this change, against mosquitto, or a scripted
+broker where the broker has to misbehave. Real clocks. Runs marked (earlier) used an earlier revision of this
+change. The code for a lost session was the same.
+
+mosquitto starts while the bridge is already retrying, 30 starts each, watched for up to 60 s:
+  main          16 connected, 14 still waiting, with no result logged for the attempt
+  pull request  30 connected
+  this change   30 connected
+Three of main's hangs were watched for 40 minutes with a healthy broker: no connection, web page not reachable.
+
+the broker goes away after a working session and comes back:
+                11 minutes                 1 hour                      2 hours
+  main          reconnected within 2 s     reconnected within 2 s      not run
+  pull request  gave up after 10 minutes,  gave up after 10 minutes,   not run
+                exit 30 s later            exit 30 s later
+  this change   reconnected within 2 s     within 2 s (earlier)        within 2 s (earlier)
+In containers without a restart policy, broker away for 22 minutes: main and this change (earlier) reconnected
+without a restart. The pull request had exited.
+
+the broker accepts reconnects and stays silent for 800 s, then answers:
+  main          reconnected
+  pull request  had exited
+  this change   reconnected
+
+a reconnect is answered with the bytes 00 00:
+  main          stays without a connection, watched for 12 minutes
+  pull request  gives up after 10 minutes, exit 30 s later
+  this change   exit after 31 s
+
+at the start, the broker accepts connections without an answer and is healthy after that:
+                silent for 480 s     every connection closed    one connection closed or silent,
+                                     for 400 s                  then the port closed for 120 s
+  main          connected            connected                  connected
+  pull request  had exited           not run                    not run
+  this change   connected            connected                  connected
+Each unanswered attempt of this change is logged as failed after 10 s.
+
+at the start, every name lookup takes 11 s:
+  main          connected at the first attempt
+  pull request  no session, nine attempts started in 2 minutes
+  this change   connected at the first attempt
+
+at the start, the broker refuses every connection, or every login: all three versions exit after 30 attempts,
+about 70 s after the start.
+
+== closing the same descriptor twice ==
+A preloaded library recorded each close() call for a descriptor that was not open, in the release builds.
+every login refused, 30 attempts per start:
+  main          0 calls in 5 starts
+  pull request  202 calls in 20 starts (600 attempts)
+  this change   0 calls in 20 starts (600 attempts)
+the broker aims to close each connection 9.999 to 10.003 s after it was opened, when the attempt gives up:
+  pull request  2 calls in 450 attempts
+  this change   0 calls in 900 completed attempts
+the broker aims to close each connection 10.999 to 11.004 s after it was opened:
+  this change   0 calls in 900 completed attempts
+
+== leftovers ==
+A broker that stays silent for an hour from the start, 300 attempts started. Samples taken every minute showed at
+most 22 threads, 37 open files and 11,576 kB of resident memory, all reached within five minutes.
+
+== broken on purpose ==
+Each variant changes one thing in a copy of the tree and runs the new tests of this change.
+Unchanged, all of them pass. Each of the 26 variants makes at least one fail:
+  the bridge does not use the check                             1 test fails
+  the check never fires                                         3 tests fail
+  the check fires on every disconnect                           3 tests fail
+  a lost connection (7) counts as final                         4 tests fail
+  a protocol error (2) does not                                 4 tests fail
+  default time limit 10 hours                                   1 test fails
+  default attempts 3000                                         1 test fails
+  no last will                                                  2 tests fail
+  last will retained                                            2 tests fail
+  no username and password                                      3 tests fail
+  failed clients are never released                             1 test fails
+  failed clients are dropped at once                            1 test fails
+  the time limit includes lookup and TCP                        1 test fails
+  time limit multiplied by 100,000                              5 tests fail
+  the library keeps the long delay after the login              4 tests fail
+  a connection closed right after the login is not noticed      2 tests fail
+  the library reconnects by itself during the attempts          1 test fails
+  one client for all attempts                                   2 tests fail
+  unanswered attempts count as well                             5 tests fail
+  refused connections do not count                              3 tests fail
+  the bridge uses another keep-alive                            1 test fails
+  the bridge brings no login                                    1 test fails
+  a refused login does not count                                3 tests fail
+  a session the library restores is given up                    1 test fails
+  refused connections always count                              1 test fails
+  a session that ended is taken for one                         2 tests fail
+
+== a stalling machine ==
+The new tests ran 16 times while the whole test process was stopped 12 to 18 times per run, for up to 4 s each.
+All 16 runs passed.
+
+== not covered ==
+A real Home Assistant, a real Govee account or device, a broker host that is switched off.
+The bridge sets no time limit for the TCP connect itself.
+A session that ends in the instant the bridge takes it over: the client the bridge gives up on may log in once
+more before it is dropped.
