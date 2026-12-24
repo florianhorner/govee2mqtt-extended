@@ -2501,10 +2501,11 @@ pub(super) mod tests {
         }
     }
 
-    /// The bridge's own loop on a session with `broker`, once it has registered.
+    /// The bridge's own loop on a session with `broker`, once it has registered, and a copy
+    /// of its client.
     async fn registered_loop(
         broker: &crate::service::mqtt_test_broker::FakeBroker,
-    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    ) -> (Client, tokio::task::JoinHandle<anyhow::Result<()>>) {
         let will_topic = availability_topic();
         let (client, subscriber) = connect_to_broker(&BrokerConnect {
             host: "127.0.0.1",
@@ -2531,14 +2532,14 @@ pub(super) mod tests {
                 discovery: Arc::default(),
             })
             .await;
-        let bridge = tokio::spawn(run_mqtt_loop(state, subscriber, client));
+        let bridge = tokio::spawn(run_mqtt_loop(state, subscriber, client.clone()));
         // The last message of a registration without devices. A connection that ends
         // before it ends the bridge as well.
         while !broker.has_published("gv2mqtt/sensor/global-version/state") {
             assert!(!bridge.is_finished(), "{:?}", bridge.await);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        bridge
+        (client, bridge)
     }
 
     /// Longer than the loop's own pauses, on any machine.
@@ -2548,7 +2549,7 @@ pub(super) mod tests {
     async fn the_bridge_ends_when_the_mqtt_library_will_not_reconnect() {
         use crate::service::mqtt_test_broker::{FakeBroker, Reply};
         let broker = FakeBroker::start(Reply::Connack(0));
-        let bridge = tokio::time::timeout(LOOP_HANG, registered_loop(&broker))
+        let (_client, bridge) = tokio::time::timeout(LOOP_HANG, registered_loop(&broker))
             .await
             .expect("the bridge registers");
         // Something that does not speak MQTT answers the reconnect.
@@ -2566,7 +2567,7 @@ pub(super) mod tests {
     async fn the_bridge_waits_for_a_broker_that_is_away_and_subscribes_again() {
         use crate::service::mqtt_test_broker::{FakeBroker, Reply};
         let broker = FakeBroker::start(Reply::Connack(0));
-        let bridge = tokio::time::timeout(LOOP_HANG, registered_loop(&broker))
+        let (client, bridge) = tokio::time::timeout(LOOP_HANG, registered_loop(&broker))
             .await
             .expect("the bridge registers");
         let subscriptions = broker.subscriptions();
@@ -2580,6 +2581,12 @@ pub(super) mod tests {
         })
         .await
         .expect("the bridge subscribes again");
+        // The bridge is still registering. `mosquitto-rs` 0.11.2 frees a client twice when the
+        // last copy is dropped while its thread is in a callback, so this copy stays until the
+        // process ends. The delay keeps it from looking for a broker on this port every second.
+        const HOUR: Duration = Duration::from_secs(60 * 60);
+        client.set_reconnect_delay(HOUR, HOUR, false).unwrap();
+        std::mem::forget(client);
         bridge.abort();
     }
 
