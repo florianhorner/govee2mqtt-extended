@@ -102,12 +102,7 @@ fn scene_value_from_capabilities<'a>(
     scene: &str,
 ) -> Option<(&'a DeviceCapability, JsonValue)> {
     capabilities.iter().find_map(|capability| {
-        if !matches!(
-            capability.kind,
-            DeviceCapabilityKind::DynamicScene
-                | DeviceCapabilityKind::DynamicSetting
-                | DeviceCapabilityKind::Mode
-        ) {
+        if !is_scene(&capability.kind) {
             return None;
         }
 
@@ -201,13 +196,15 @@ impl GoveeApiClient {
                 let url = self.endpoint("/router/api/v1/user/devices");
                 let resp: GetDevicesResponse<JsonValue> =
                     self.get_request_with_json_response(url).await?;
-                check_reply(resp.code, &resp.message, !resp.data.is_empty())?;
+                let earlier = earlier_devices(cache);
+                let usable = earlier.is_empty() && !resp.data.is_empty();
+                check_reply(resp.code, &resp.message, usable)?;
                 let fetched_at_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_millis() as u64;
                 Ok(CacheComputeResult::Value(read_device_entries(
                     resp.data,
-                    earlier_devices(cache),
+                    earlier,
                     fetched_at_ms,
                 )?))
             },
@@ -272,8 +269,9 @@ impl GoveeApiClient {
             .request_with_json_response(Method::POST, url, &request)
             .await?;
 
-        let has_data = !resp.payload.capabilities.is_empty();
-        check_reply(resp.code, &resp.message, has_data)?;
+        // The bridge reads a missing power state as off, so an incomplete
+        // reply must not count.
+        check_reply(resp.code, &resp.message, false)?;
         Ok(resp.payload)
     }
 
@@ -309,7 +307,8 @@ impl GoveeApiClient {
                     .request_with_json_response(Method::POST, url, &request)
                     .await?;
 
-                Ok(CacheComputeResult::Value(resp.into_capabilities()?))
+                let saved = saved_scenes(&key);
+                Ok(CacheComputeResult::Value(resp.into_capabilities(&saved)?))
             },
         )
         .await
@@ -347,7 +346,8 @@ impl GoveeApiClient {
                     .request_with_json_response(Method::POST, url, &request)
                     .await?;
 
-                Ok(CacheComputeResult::Value(resp.into_capabilities()?))
+                let saved = saved_scenes(&key);
+                Ok(CacheComputeResult::Value(resp.into_capabilities(&saved)?))
             },
         )
         .await
@@ -384,13 +384,7 @@ impl GoveeApiClient {
             ("undoc_caps", &undoc_caps),
         ] {
             for cap in caps {
-                let is_scene = matches!(
-                    cap.kind,
-                    DeviceCapabilityKind::DynamicScene
-                        | DeviceCapabilityKind::DynamicSetting
-                        | DeviceCapabilityKind::Mode
-                );
-                if !is_scene {
+                if !is_scene(&cap.kind) {
                     continue;
                 }
 
@@ -701,17 +695,25 @@ impl GoveeApiClient {
     }
 }
 
-/// Govee has sent replies without a `code` and with `msg: null` whose data was
-/// complete. A reply that lacks either counts only when it brings data: an empty
-/// one is no statement that there is nothing, and must not replace what an
-/// earlier reply said.
-fn check_reply(code: Option<u32>, message: &Option<String>, has_data: bool) -> anyhow::Result<()> {
+/// Govee has sent replies without a `code` and with `msg: null`. Nothing tells
+/// whether the data in a reply that lacks either is complete, so it counts only
+/// when it is `usable`: it brings data, and none is saved that it would replace.
+fn check_reply(code: Option<u32>, message: &Option<String>, usable: bool) -> anyhow::Result<()> {
     match (code, message) {
         (Some(200), Some(_)) => Ok(()),
-        (None | Some(200), _) if has_data => Ok(()),
-        (None | Some(200), _) => anyhow::bail!("Govee's reply is incomplete and has no data"),
+        (None | Some(200), _) if usable => Ok(()),
+        (None | Some(200), _) => anyhow::bail!("Govee's reply lacks its code or message"),
         (Some(code), _) => anyhow::bail!("Govee's reply has code {code}"),
     }
+}
+
+fn is_scene(kind: &DeviceCapabilityKind) -> bool {
+    matches!(
+        kind,
+        DeviceCapabilityKind::DynamicScene
+            | DeviceCapabilityKind::DynamicSetting
+            | DeviceCapabilityKind::Mode
+    )
 }
 
 fn lists_a_scene(caps: &[DeviceCapability]) -> bool {
@@ -719,6 +721,14 @@ fn lists_a_scene(caps: &[DeviceCapability]) -> bool {
         matches!(&cap.parameters, Some(DeviceParameters::Enum { options })
             if options.iter().any(|option| !option.name.is_empty()))
     })
+}
+
+fn saved_scenes(key: &str) -> Vec<DeviceCapability> {
+    let mut saved: Vec<DeviceCapability> =
+        crate::cache::read_cached_value(&crate::cache::CACHE.load(), "http-api", key)
+            .unwrap_or_default();
+    saved.retain(|cap| is_scene(&cap.kind));
+    saved
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -733,9 +743,13 @@ struct GetDeviceScenesResponse {
 }
 
 impl GetDeviceScenesResponse {
-    fn into_capabilities(self) -> anyhow::Result<Vec<DeviceCapability>> {
+    fn into_capabilities(
+        self,
+        saved: &[DeviceCapability],
+    ) -> anyhow::Result<Vec<DeviceCapability>> {
         let capabilities = self.payload.capabilities;
-        check_reply(self.code, &self.message, lists_a_scene(&capabilities))?;
+        let usable = !lists_a_scene(saved) && lists_a_scene(&capabilities);
+        check_reply(self.code, &self.message, usable)?;
         Ok(capabilities)
     }
 }
@@ -880,35 +894,38 @@ fn earlier_devices(cache: &sqlite_cache::Cache) -> Vec<HttpDeviceInfo> {
 }
 
 /// Read each entry on its own, so one that Govee sends in an unknown shape
-/// does not cost the household its other devices.
+/// does not cost the household its other devices. A saved device that the list
+/// lacks keeps its earlier description while such an entry may be that device:
+/// it has its ID, or its model and no other saved device's ID, or neither ID
+/// nor model.
 fn read_device_entries(
     entries: Vec<JsonValue>,
-    earlier: Vec<HttpDeviceInfo>,
+    mut earlier: Vec<HttpDeviceInfo>,
     fetched_at_ms: u64,
 ) -> anyhow::Result<DeviceListFetch> {
+    let plain = |text: &str| text.replace([':', ' '], "").to_ascii_lowercase();
     let mut list = DeviceListFetch {
         fetched_at_ms,
         devices: vec![],
         unreadable: vec![],
     };
     let sent_devices = !entries.is_empty();
+    let mut unreadable = vec![];
     for entry in entries {
         match from_json(entry.to_string()) {
             Ok(device) => list.devices.push(device),
             Err(err) => {
-                let text = |field: &str| entry[field].as_str().unwrap_or("unknown").to_string();
-                let known = earlier.iter().find(|d| entry["device"] == d.device);
+                let text = |field: &str| match &entry[field] {
+                    JsonValue::String(text) => text.clone(),
+                    JsonValue::Number(number) => number.to_string(),
+                    _ => String::new(),
+                };
+                let (id, sku) = (text("device"), text("sku"));
                 log::warn!(
-                    "Cannot read {name} ({id} {sku}) in Govee's device list, {action}: {err:#}",
+                    "Cannot read {name:?} ({id:?} {sku:?}) in Govee's device list: {err:#}",
                     name = text("deviceName"),
-                    id = text("device"),
-                    sku = text("sku"),
-                    action = match known {
-                        Some(_) => "keeping its earlier description",
-                        None => "skipping this device",
-                    }
                 );
-                list.unreadable.extend(known.cloned());
+                unreadable.push((plain(&id), plain(&sku)));
             }
         }
     }
@@ -916,6 +933,24 @@ fn read_device_entries(
         !list.devices.is_empty() || !sent_devices,
         "no entry in Govee's device list could be read"
     );
+    earlier.retain(|device| !plain(&device.device).is_empty());
+    let has = |devices: &[HttpDeviceInfo], id: &str| devices.iter().any(|d| plain(&d.device) == id);
+    for device in &earlier {
+        let (id, sku) = (plain(&device.device), plain(&device.sku));
+        let may_be_it = unreadable.iter().any(|(entry_id, entry_sku)| {
+            let nameless = entry_id.is_empty() && entry_sku.is_empty();
+            *entry_id == id || !has(&earlier, entry_id) && (*entry_sku == sku || nameless)
+        });
+        if may_be_it && !has(&list.devices, &id) {
+            log::warn!(
+                "Keeping the earlier description of {name} ({id} {sku}), which Govee's device list lacks",
+                name = device.device_name,
+                id = device.device,
+                sku = device.sku
+            );
+            list.unreadable.push(device.clone());
+        }
+    }
     Ok(list)
 }
 
@@ -2329,6 +2364,7 @@ pub(crate) mod test {
     pub(crate) const DEVICES: &str = "/router/api/v1/user/devices";
     pub(crate) const SCENES: &str = "/router/api/v1/device/scenes";
     pub(crate) const DIY_SCENES: &str = "/router/api/v1/device/diy-scenes";
+    pub(crate) const DEVICE_STATE: &str = "/router/api/v1/device/state";
 
     /// Answers each Platform API path with the reply last set for it.
     pub(crate) struct ReplyServer {
@@ -2406,6 +2442,13 @@ pub(crate) mod test {
                 "instance": "lightScene",
                 "parameters": {"dataType": "ENUM", "options": options},
             }]},
+        })
+    }
+
+    pub(crate) fn state_reply(capabilities: JsonValue) -> JsonValue {
+        json!({
+            "requestId": "test", "msg": "success", "code": 200,
+            "payload": {"sku": "H6001", "device": "lamp", "capabilities": capabilities},
         })
     }
 
@@ -2550,8 +2593,66 @@ pub(crate) mod test {
         assert!(!lists_a_scene(&none));
     }
 
+    #[tokio::test]
+    async fn a_scene_list_without_a_code_counts_only_while_no_scene_is_saved() {
+        let server = ReplyServer::new().await;
+        let fixture = SceneCatalogFixture::answered_by(&server).await;
+        let diy_key = format!(
+            "scene-list-diy-{}-{}",
+            fixture.info.sku, fixture.info.device
+        );
+        let keys = [fixture.scene_list_key(), diy_key];
+        let list = || server.client.list_scene_names(&fixture.info);
+        let expire_lists = || async {
+            for key in &keys {
+                expire::<Vec<DeviceCapability>>(&crate::cache::CACHE.load(), key).await;
+            }
+        };
+
+        // A named option of another control is no scene either.
+        let mut no_scene = scene_reply(&["on"]);
+        no_scene["payload"]["capabilities"][0]["type"] = json!("devices.capabilities.on_off");
+        let all = vec!["Bonfire", "Mine", "Sunset", "Yours"];
+        for no_scenes in [scene_reply(&[]), no_scene.clone()] {
+            fixture.forget_scene_lists();
+            server.reply(SCENES, no_scenes.clone());
+            server.reply(DIY_SCENES, no_scenes);
+            assert!(list().await.unwrap().is_empty());
+
+            expire_lists().await;
+            server.reply(SCENES, without_code(scene_reply(&["Bonfire", "Sunset"])));
+            server.reply(DIY_SCENES, without_code(scene_reply(&["Mine", "Yours"])));
+            assert_eq!(list().await.unwrap(), all);
+        }
+
+        // That option does not keep the bridge from asking for the DIY scenes.
+        fixture.forget_scene_lists();
+        server.reply(SCENES, without_code(no_scene));
+        server.reply(DIY_SCENES, scene_reply(&["Mine"]));
+        assert_eq!(list().await.unwrap(), vec!["Mine"]);
+
+        fixture.forget_scene_lists();
+        server.reply(SCENES, without_code(scene_reply(&["Bonfire", "Sunset"])));
+        server.reply(DIY_SCENES, without_code(scene_reply(&["Mine", "Yours"])));
+        assert_eq!(list().await.unwrap(), all);
+
+        // Twice, because the first refusal writes the saved lists again.
+        for _ in 0..2 {
+            expire_lists().await;
+            server.reply(SCENES, without_code(scene_reply(&["Bonfire"])));
+            server.reply(DIY_SCENES, without_code(scene_reply(&["Mine"])));
+            assert_eq!(list().await.unwrap(), all);
+        }
+
+        expire_lists().await;
+        server.reply(SCENES, scene_reply(&["Bonfire"]));
+        server.reply(DIY_SCENES, scene_reply(&["Mine"]));
+        assert_eq!(list().await.unwrap(), vec!["Bonfire", "Mine"]);
+    }
+
     /// Only a reply with code 200 and a message may say that there is nothing.
-    /// One that lacks either needs data, and any other code is a refusal.
+    /// One that lacks either needs data and must not replace a saved scene, and
+    /// any other code is a refusal.
     #[test]
     fn a_reply_counts_by_its_code_its_message_and_its_data() {
         let url = reqwest::Url::parse("https://example.com/scenes").unwrap();
@@ -2564,7 +2665,14 @@ pub(crate) mod test {
             json!(0),
         ] {
             for message in [json!(missing), json!(null), json!(""), json!("text")] {
-                for names in [&["Bonfire"][..], &[]] {
+                for (names, saved) in [
+                    (&["Bonfire"][..], &[][..]),
+                    (&["Bonfire"], &["Sunset"]),
+                    (&[], &[]),
+                    (&[], &["Sunset"]),
+                ] {
+                    let saved = scene_reply(saved)["payload"]["capabilities"].clone();
+                    let saved: Vec<DeviceCapability> = serde_json::from_value(saved).unwrap();
                     let mut reply = scene_reply(names);
                     for (field, value) in [("code", &code), ("msg", &message)] {
                         reply[field] = value.clone();
@@ -2574,11 +2682,12 @@ pub(crate) mod test {
                     }
                     let whole = code == 200 && message.is_string() && message != missing;
                     let lacks_code = code == missing || code.is_null();
-                    let expected = whole || (code == 200 || lacks_code) && !names.is_empty();
+                    let usable = !names.is_empty() && !lists_a_scene(&saved);
+                    let expected = whole || (code == 200 || lacks_code) && usable;
 
                     let body = reply.to_string();
                     let read = parse_json_body_with_policy(&url, body.as_bytes(), false)
-                        .and_then(GetDeviceScenesResponse::into_capabilities);
+                        .and_then(|reply: GetDeviceScenesResponse| reply.into_capabilities(&saved));
                     assert_eq!(read.is_ok(), expected, "{body}: {read:?}");
                 }
             }
@@ -2586,30 +2695,26 @@ pub(crate) mod test {
     }
 
     #[tokio::test]
-    async fn a_state_reply_without_a_code_counts_only_with_a_state() {
+    async fn a_state_reply_counts_only_with_its_code_and_its_message() {
         let server = ReplyServer::new().await;
         let info = SceneCatalogFixture::answered_by(&server).await.info.clone();
-        let reply = |capabilities: JsonValue| {
-            without_code(json!({
-                "requestId": "test", "msg": "success", "code": 200,
-                "payload": {"sku": "H6001", "device": "lamp", "capabilities": capabilities},
-            }))
-        };
-        let path = "/router/api/v1/device/state";
+        let reply = state_reply(json!([{
+            "type": "devices.capabilities.on_off",
+            "instance": "powerSwitch",
+            "state": {"value": 1},
+        }]));
+        let mut no_message = reply.clone();
+        no_message["msg"] = JsonValue::Null;
 
-        server.reply(
-            path,
-            reply(json!([{
-                "type": "devices.capabilities.on_off",
-                "instance": "powerSwitch",
-                "state": {"value": 1},
-            }])),
-        );
-        let state = server.client.get_device_state(&info).await.unwrap();
-        assert_eq!(state.capabilities[0].state, json!({"value": 1}));
-
-        server.reply(path, reply(json!([])));
-        assert!(server.client.get_device_state(&info).await.is_err());
+        for (reply, counts) in [
+            (reply.clone(), true),
+            (without_code(reply), false),
+            (no_message, false),
+        ] {
+            server.reply(DEVICE_STATE, reply.clone());
+            let state = server.client.get_device_state(&info).await;
+            assert_eq!(state.is_ok(), counts, "{reply}");
+        }
     }
 
     #[tokio::test]
@@ -2663,6 +2768,192 @@ pub(crate) mod test {
     }
 
     #[tokio::test]
+    async fn a_device_list_without_a_code_does_not_replace_a_saved_one() {
+        let server = ReplyServer::new().await;
+        let mut lamp = device_entry("lamp");
+        lamp["capabilities"] = json!([{
+            "type": "devices.capabilities.on_off", "instance": "powerSwitch",
+        }]);
+        let without_controls = device_list_reply(&[device_entry("lamp"), device_entry("fan")]);
+        let mut without_message = without_controls.clone();
+        without_message["message"] = JsonValue::Null;
+
+        for incomplete in [
+            without_code(without_controls),
+            without_code(device_list_reply(&[device_entry("fan")])),
+            without_message,
+        ] {
+            let cache = fresh_cache();
+            server.reply(
+                DEVICES,
+                device_list_reply(&[lamp.clone(), device_entry("fan")]),
+            );
+            let saved = server.client.device_list_through(&cache).await.unwrap();
+            assert_eq!(ids(&saved.devices), vec!["lamp", "fan"]);
+
+            // Its time stays as well, so it cannot confirm that a control is gone.
+            expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+            server.reply(DEVICES, incomplete.clone());
+            let served = server.client.device_list_through(&cache).await.unwrap();
+            let on_disk: DeviceListFetch =
+                crate::cache::read_cached_value(&cache, "http-api", "device-list-fetch").unwrap();
+            assert_eq!(json!(served), json!(saved), "{incomplete}");
+            assert_eq!(json!(on_disk), json!(saved), "{incomplete}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_device_is_kept_while_an_unreadable_entry_may_be_it() {
+        let server = ReplyServer::new().await;
+        for (entry, may_be_the_lamp) in [
+            (json!(null), true),
+            (json!({}), true),
+            (json!({"sku": "H6001", "capabilities": []}), true),
+            (
+                json!({"sku": "h6001 ", "device": null, "capabilities": []}),
+                true,
+            ),
+            (
+                json!({"sku": "H6001", "device": " ", "capabilities": null}),
+                true,
+            ),
+            (
+                json!({"sku": "H6001", "device": "other", "capabilities": null}),
+                true,
+            ),
+            (
+                json!({"sku": "BaseGroup", "device": "LA:MP", "capabilities": null}),
+                true,
+            ),
+            (
+                json!({"sku": "BaseGroup", "roomId": 9911, "capabilities": []}),
+                false,
+            ),
+            (
+                json!({"sku": "BaseGroup", "device": 9911, "capabilities": []}),
+                false,
+            ),
+            (json!({"device": 9911}), false),
+            // It is the fan, so it cannot be the lamp as well.
+            (
+                json!({"sku": "H6001", "device": "FAN", "capabilities": null}),
+                false,
+            ),
+        ] {
+            let cache = fresh_cache();
+            let room = json!({"sku": "BaseGroup", "device": "", "capabilities": []});
+            let everything = [device_entry("lamp"), device_entry("fan"), room];
+            server.reply(DEVICES, device_list_reply(&everything));
+            server.client.device_list_through(&cache).await.unwrap();
+
+            // Twice, because the second list replaces the one that had the lamp.
+            for _ in 0..2 {
+                expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+                let reply = [entry.clone(), device_entry("fan"), device_entry("new")];
+                server.reply(DEVICES, device_list_reply(&reply));
+                let list = server.client.device_list_through(&cache).await.unwrap();
+                assert_eq!(ids(&list.devices), vec!["fan", "new"], "{entry}");
+                let kept = if may_be_the_lamp {
+                    vec!["lamp"]
+                } else {
+                    vec![]
+                };
+                assert_eq!(ids(&list.unreadable), kept, "{entry}");
+            }
+
+            // A device that a complete list lacks was removed from the account.
+            expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+            server.reply(DEVICES, device_list_reply(&[device_entry("fan")]));
+            let list = server.client.device_list_through(&cache).await.unwrap();
+            assert_eq!(ids(&list.into_devices()), vec!["fan"], "{entry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_copy_does_not_bring_back_an_earlier_description() {
+        let server = ReplyServer::new().await;
+        let cache = fresh_cache();
+        server.reply(DEVICES, device_list_reply(&[device_entry("LA:MP")]));
+        server.client.device_list_through(&cache).await.unwrap();
+
+        expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+        let reply = [device_entry("lamp"), unreadable_entry("LA:MP")];
+        server.reply(DEVICES, device_list_reply(&reply));
+        let list = server.client.device_list_through(&cache).await.unwrap();
+        assert_eq!(ids(&list.into_devices()), vec!["lamp"]);
+    }
+
+    #[tokio::test]
+    async fn a_room_without_an_id_does_not_hold_back_the_other_devices() {
+        let server = ReplyServer::new().await;
+        let empty_id = json!({"sku": "BaseGroup", "device": "", "capabilities": []});
+        let unreadable = json!({"sku": "BaseGroup", "device": "", "capabilities": null});
+        let no_id = json!({"sku": "BaseGroup", "roomId": 9911, "capabilities": []});
+        let with_id = json!({"sku": "BaseGroup", "device": "9911", "capabilities": []});
+        for rooms in [
+            [&empty_id, &empty_id],
+            [&unreadable, &unreadable],
+            [&no_id, &no_id],
+            [&with_id, &empty_id],
+        ] {
+            let cache = fresh_cache();
+            // The second list has a new name for the lamp and "new" instead of "fan".
+            // The room is another model, so it cannot be the missing fan.
+            let lists = [("Lamp", "fan"), ("Reading lamp", "new")];
+            for ((name, other), room) in lists.into_iter().zip(rooms) {
+                let mut lamp = device_entry("lamp");
+                lamp["deviceName"] = json!(name);
+                let reply = device_list_reply(&[lamp, device_entry(other), room.clone()]);
+                server.reply(DEVICES, reply);
+                let list = server.client.device_list_through(&cache).await.unwrap();
+                assert_eq!(list.devices[0].device_name, name, "{room}");
+                assert_eq!(ids(&list.devices)[..2], ["lamp", other], "{room}");
+                assert!(list.unreadable.is_empty(), "{room}");
+                expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_entry_next_to_every_saved_device_holds_nothing_back() {
+        let server = ReplyServer::new().await;
+        let cache = fresh_cache();
+        let lamp = device_entry("lamp");
+        server.reply(DEVICES, device_list_reply(&[lamp.clone()]));
+        server.client.device_list_through(&cache).await.unwrap();
+
+        expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+        let reply = device_list_reply(&[lamp, JsonValue::Null, device_entry("new")]);
+        server.reply(DEVICES, reply);
+        let list = server.client.device_list_through(&cache).await.unwrap();
+        assert_eq!(ids(&list.devices), vec!["lamp", "new"]);
+    }
+
+    #[tokio::test]
+    async fn a_group_with_a_number_as_its_id_does_not_hold_back_the_other_devices() {
+        let server = ReplyServer::new().await;
+        let cache = fresh_cache();
+        server.reply(
+            DEVICES,
+            device_list_reply(&[device_entry("lamp"), device_entry("9911")]),
+        );
+        server.client.device_list_through(&cache).await.unwrap();
+
+        expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
+        let mut renamed = device_entry("lamp");
+        renamed["deviceName"] = json!("Reading lamp");
+        let group = |id: u32| json!({"sku": "SameModeGroup", "device": id, "capabilities": []});
+        server.reply(
+            DEVICES,
+            device_list_reply(&[renamed, group(9911), group(123456)]),
+        );
+        let list = server.client.device_list_through(&cache).await.unwrap();
+        assert_eq!(ids(&list.devices), vec!["lamp"]);
+        assert_eq!(list.devices[0].device_name, "Reading lamp");
+        assert_eq!(ids(&list.unreadable), vec!["9911"], "known from before");
+    }
+
+    #[tokio::test]
     async fn an_unreadable_entry_does_not_cost_a_household_its_other_devices() {
         let server = ReplyServer::new().await;
         server.reply(
@@ -2698,12 +2989,12 @@ pub(crate) mod test {
         server.client.device_list_through(&cache).await.unwrap();
 
         // Twice, because the second list replaces the one that had the lamp.
-        for _ in 0..2 {
+        for id in ["lamp", "LA:MP"] {
             expire::<DeviceListFetch>(&cache, "device-list-fetch").await;
             server.reply(
                 DEVICES,
                 device_list_reply(&[
-                    unreadable_entry("lamp"),
+                    unreadable_entry(id),
                     device_entry("fan"),
                     device_entry("new"),
                 ]),

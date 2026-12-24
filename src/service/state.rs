@@ -1595,6 +1595,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_state_reply_without_a_code_leaves_a_lit_lamp_on() {
+        use crate::platform_api::test::{state_reply, without_code, ReplyServer, DEVICE_STATE};
+
+        let server = ReplyServer::new().await;
+        let state = Arc::new(State::new());
+        state.set_platform_client(server.client.clone()).await;
+        let info = http_device_info("lit-lamp", "lightScene");
+        state
+            .device_mut(&info.sku, &info.device)
+            .await
+            .set_http_device_info(info.clone());
+        let device = || async { state.device_by_id(&info.device).await.unwrap() };
+        let online = serde_json::json!({
+            "type": "devices.capabilities.online",
+            "instance": "online", "state": {"value": true},
+        });
+        let power = serde_json::json!({
+            "type": "devices.capabilities.on_off",
+            "instance": "powerSwitch", "state": {"value": 1},
+        });
+
+        server.reply(
+            DEVICE_STATE,
+            state_reply(serde_json::json!([online, power])),
+        );
+        assert!(state.poll_platform_api(&device().await).await.unwrap());
+        let lit = device().await.device_state().unwrap();
+        assert_eq!((lit.on, lit.light_on), (true, Some(true)));
+
+        server.reply(
+            DEVICE_STATE,
+            without_code(state_reply(serde_json::json!([online]))),
+        );
+        assert!(state.poll_platform_api(&device().await).await.is_err());
+        let after = device().await.device_state().unwrap();
+        assert_eq!(serde_json::json!(after), serde_json::json!(lit));
+    }
+
+    #[tokio::test]
     async fn skipped_platform_polls_do_not_record_attempts() {
         let (base_url, _) = crate::platform_api::test::capture_server();
         for reason in ["no-client", "no-metadata", "unsupported-type"] {
