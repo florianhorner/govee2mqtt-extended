@@ -9,11 +9,11 @@ use crate::platform_api::{
     FIVE_MINUTES,
 };
 use crate::service::coordinator::Coordinator;
-use crate::service::device::{Device, PendingColor, VideoPowerOff};
+use crate::service::device::{Device, PendingColor};
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
 use crate::temperature::{TemperatureScale, TemperatureValue};
-use crate::undoc_api::{GoveeUndocumentedApi, ParsedOneClick};
+use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -66,67 +66,11 @@ pub struct State {
     hass_client: Mutex<Option<HassClient>>,
     hass_discovery_prefix: Mutex<String>,
     temperature_scale: Mutex<TemperatureScale>,
-    #[cfg(test)]
-    pub(super) shortcut_targets: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 pub type StateHandle = Arc<State>;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Dispatch<'a> {
-    Untracked,
-    Device(&'a State, &'a str),
-    Shortcut(&'a State),
-}
-
-pub(crate) struct Control<'a, T> {
-    pub(crate) sender: &'a T,
-    pub(crate) dispatch: Dispatch<'a>,
-}
-
-fn device_topic(device: &Device) -> Option<&str> {
-    device.undoc_device_info.as_ref()?.entry.device_topic().ok()
-}
-
-impl<'a> Dispatch<'a> {
-    pub(crate) fn bind<T>(self, sender: &'a T) -> Control<'a, T> {
-        Control {
-            sender,
-            dispatch: self,
-        }
-    }
-
-    pub(crate) async fn handoff(self, topic: Option<&str>) {
-        fn supersede(device: &mut Device) {
-            if matches!(device.video_power_off, VideoPowerOff::Retry(_)) {
-                device.video_power_off = VideoPowerOff::Idle;
-            }
-        }
-
-        match self {
-            Self::Untracked => {}
-            Self::Device(state, id) => {
-                if let Some(device) = state.devices_by_id.lock().await.get_mut(id) {
-                    supersede(device);
-                }
-            }
-            Self::Shortcut(state) => {
-                let Some(topic) = topic else { return };
-                for device in state.devices_by_id.lock().await.values_mut() {
-                    if device_topic(device) == Some(topic) {
-                        supersede(device);
-                    }
-                }
-            }
-        }
-    }
-}
-
 impl State {
-    pub(super) fn dispatch<'a>(&'a self, device: &'a Device) -> Dispatch<'a> {
-        Dispatch::Device(self, &device.id)
-    }
-
     pub fn new() -> Self {
         Self::default()
     }
@@ -243,47 +187,6 @@ impl State {
     /// This method will not return until the calling task is permitted
     /// to proceed with its control attempt.
     pub async fn resolve_device_for_control(
-        self: &Arc<Self>,
-        label: &str,
-    ) -> anyhow::Result<Coordinator> {
-        self.coordinate_device_control(label).await
-    }
-
-    pub(super) async fn activate_one_click(&self, item: &ParsedOneClick) -> anyhow::Result<()> {
-        let iot = self
-            .get_iot_client()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("AWS IoT client is not available"))?;
-        let mut targets: Vec<_> = self
-            .devices_by_id
-            .lock()
-            .await
-            .values()
-            .filter_map(|device| {
-                let topic = device_topic(device)?;
-                item.entries
-                    .iter()
-                    .any(|entry| !entry.msgs.is_empty() && entry.topic.as_str() == topic)
-                    .then(|| device.clone())
-            })
-            .collect();
-        targets.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        #[cfg(test)]
-        self.shortcut_targets
-            .lock()
-            .unwrap()
-            .replace(targets.iter().map(|device| device.id.clone()).collect());
-        let mut permits = Vec::with_capacity(targets.len());
-        for device in &targets {
-            permits.push(self.acquire_device_update_permit(device).await?);
-        }
-        Dispatch::Shortcut(self)
-            .bind(&iot)
-            .activate_one_click(item)
-            .await
-    }
-
-    pub(crate) async fn coordinate_device_control(
         self: &Arc<Self>,
         label: &str,
     ) -> anyhow::Result<Coordinator> {
@@ -428,7 +331,6 @@ impl State {
                 self.device_mut(&device.sku, &device.id)
                     .await
                     .note_platform_poll_attempt();
-                let requested = Instant::now();
                 let http_state = client
                     .get_device_state(info)
                     .await
@@ -437,7 +339,7 @@ impl State {
 
                 {
                     let mut device = self.device_mut(&device.sku, &device.id).await;
-                    device.set_http_device_state_from_poll(http_state, requested);
+                    device.set_http_device_state(http_state);
                     device.note_platform_poll_success();
                 }
                 self.notify_of_state_change(&device.id)
@@ -472,12 +374,11 @@ impl State {
             Some(client) => {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Instant::now() <= deadline {
-                    let requested = Instant::now();
                     let status = client.query_status(device).await?;
                     let accepted = (acceptor)(&status);
                     self.device_mut(&device.sku, &device.device)
                         .await
-                        .set_lan_device_status_from_query(status, requested);
+                        .set_lan_device_status(status);
                     if accepted {
                         return Ok(true);
                     }
@@ -499,10 +400,7 @@ impl State {
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to send {value:?} control to {device}");
-                self.dispatch(device)
-                    .bind(&client)
-                    .control_device(info, capability, value)
-                    .await?;
+                client.control_device(info, capability, value).await?;
                 return Ok(());
             }
         }
@@ -536,7 +434,7 @@ impl State {
         on: bool,
     ) -> anyhow::Result<()> {
         if self
-            .try_humidifier_set_nightlight(device, self.dispatch(device), |p| p.on = on)
+            .try_humidifier_set_nightlight(device, |p| p.on = on)
             .await?
         {
             return Ok(());
@@ -553,7 +451,7 @@ impl State {
 
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} light power state");
-            self.dispatch(device).bind(lan_dev).send_turn(on).await?;
+            lan_dev.send_turn(on).await?;
             self.poll_lan_api(lan_dev, |status| status.on == on).await?;
             return Ok(());
         }
@@ -562,10 +460,7 @@ impl State {
             if let Some(iot) = self.get_iot_client().await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} light power state");
-                    self.dispatch(device)
-                        .bind(&iot)
-                        .set_power_state(&info.entry, on)
-                        .await?;
+                    iot.set_power_state(&info.entry, on).await?;
                     self.record_power_command(device, on).await;
                     return Ok(());
                 }
@@ -575,10 +470,7 @@ impl State {
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} light {instance_name} state");
-                self.dispatch(device)
-                    .bind(&client)
-                    .set_toggle_state(info, instance_name, on)
-                    .await?;
+                client.set_toggle_state(info, instance_name, on).await?;
                 self.record_power_command(device, on).await;
                 return Ok(());
             }
@@ -592,19 +484,9 @@ impl State {
         device: &Device,
         on: bool,
     ) -> anyhow::Result<()> {
-        self.device_power_on_with_dispatch(device, on, self.dispatch(device))
-            .await
-    }
-
-    async fn device_power_on_with_dispatch(
-        self: &Arc<Self>,
-        device: &Device,
-        on: bool,
-        dispatch: Dispatch<'_>,
-    ) -> anyhow::Result<()> {
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} power state");
-            dispatch.bind(lan_dev).send_turn(on).await?;
+            lan_dev.send_turn(on).await?;
             self.poll_lan_api(lan_dev, |status| status.on == on).await?;
             return Ok(());
         }
@@ -613,7 +495,7 @@ impl State {
             if let Some(iot) = self.get_iot_client().await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} power state");
-                    dispatch.bind(&iot).set_power_state(&info.entry, on).await?;
+                    iot.set_power_state(&info.entry, on).await?;
                     self.record_power_command(device, on).await;
                     return Ok(());
                 }
@@ -623,7 +505,7 @@ impl State {
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} power state");
-                dispatch.bind(&client).set_power_state(info, on).await?;
+                client.set_power_state(info, on).await?;
                 self.record_power_command(device, on).await;
                 return Ok(());
             }
@@ -638,7 +520,7 @@ impl State {
         percent: u8,
     ) -> anyhow::Result<()> {
         if self
-            .try_humidifier_set_nightlight(device, self.dispatch(device), |p| {
+            .try_humidifier_set_nightlight(device, |p| {
                 p.brightness = percent;
                 p.on = true;
             })
@@ -649,10 +531,7 @@ impl State {
 
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} brightness");
-            self.dispatch(device)
-                .bind(lan_dev)
-                .send_brightness(percent)
-                .await?;
+            lan_dev.send_brightness(percent).await?;
             self.poll_lan_api(lan_dev, |status| status.brightness == percent)
                 .await?;
             return Ok(());
@@ -662,10 +541,7 @@ impl State {
             if let Some(iot) = self.get_iot_client().await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} brightness");
-                    self.dispatch(device)
-                        .bind(&iot)
-                        .set_brightness(&info.entry, percent)
-                        .await?;
+                    iot.set_brightness(&info.entry, percent).await?;
                     return Ok(());
                 }
             }
@@ -674,10 +550,7 @@ impl State {
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} brightness");
-                self.dispatch(device)
-                    .bind(&client)
-                    .set_brightness(info, percent)
-                    .await?;
+                client.set_brightness(info, percent).await?;
                 return Ok(());
             }
         }
@@ -689,22 +562,9 @@ impl State {
         device: &Device,
         kelvin: u32,
     ) -> anyhow::Result<()> {
-        self.device_set_color_temperature_with_dispatch(device, kelvin, self.dispatch(device))
-            .await
-    }
-
-    async fn device_set_color_temperature_with_dispatch(
-        self: &Arc<Self>,
-        device: &Device,
-        kelvin: u32,
-        dispatch: Dispatch<'_>,
-    ) -> anyhow::Result<()> {
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} color temperature");
-            dispatch
-                .bind(lan_dev)
-                .send_color_temperature_kelvin(kelvin)
-                .await?;
+            lan_dev.send_color_temperature_kelvin(kelvin).await?;
             // Clear before polling: poll_lan_api emits the state notification, so the
             // scene must already be cleared or HA briefly sees the new color + old scene.
             self.device_mut(&device.sku, &device.id)
@@ -719,10 +579,7 @@ impl State {
             if let Some(iot) = self.get_iot_client().await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color temperature");
-                    dispatch
-                        .bind(&iot)
-                        .set_color_temperature(&info.entry, kelvin)
-                        .await?;
+                    iot.set_color_temperature(&info.entry, kelvin).await?;
                     self.record_color_command(device, PendingColor::Kelvin(kelvin))
                         .await;
                     self.record_active_scene(device, None).await?;
@@ -734,10 +591,7 @@ impl State {
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} color temperature");
-                dispatch
-                    .bind(&client)
-                    .set_color_temperature(info, kelvin)
-                    .await?;
+                client.set_color_temperature(info, kelvin).await?;
                 self.record_color_command(device, PendingColor::Kelvin(kelvin))
                     .await;
                 self.record_active_scene(device, None).await?;
@@ -751,7 +605,6 @@ impl State {
     async fn try_humidifier_set_nightlight<F: Fn(&mut SetHumidifierNightlightParams)>(
         self: &Arc<Self>,
         device: &Device,
-        dispatch: Dispatch<'_>,
         apply: F,
     ) -> anyhow::Result<bool> {
         let mut params: SetHumidifierNightlightParams =
@@ -762,10 +615,7 @@ impl State {
             if let Some(iot) = self.get_iot_client().await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color");
-                    dispatch
-                        .bind(&iot)
-                        .send_real(&info.entry, command.base64())
-                        .await?;
+                    iot.send_real(&info.entry, command.base64()).await?;
                     return Ok(true);
                 }
             }
@@ -789,10 +639,7 @@ impl State {
         ) {
             if let Some(iot) = self.get_iot_client().await {
                 if let Some(info) = &device.undoc_device_info {
-                    self.dispatch(device)
-                        .bind(&iot)
-                        .send_real(&info.entry, command.base64())
-                        .await?;
+                    iot.send_real(&info.entry, command.base64()).await?;
                     return Ok(());
                 }
             }
@@ -800,10 +647,7 @@ impl State {
 
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
-                self.dispatch(device)
-                    .bind(&client)
-                    .set_work_mode(info, work_mode, value)
-                    .await?;
+                client.set_work_mode(info, work_mode, value).await?;
                 return Ok(());
             }
         }
@@ -817,20 +661,8 @@ impl State {
         g: u8,
         b: u8,
     ) -> anyhow::Result<()> {
-        self.device_set_color_rgb_with_dispatch(device, r, g, b, self.dispatch(device))
-            .await
-    }
-
-    async fn device_set_color_rgb_with_dispatch(
-        self: &Arc<Self>,
-        device: &Device,
-        r: u8,
-        g: u8,
-        b: u8,
-        dispatch: Dispatch<'_>,
-    ) -> anyhow::Result<()> {
         if self
-            .try_humidifier_set_nightlight(device, dispatch, |p| {
+            .try_humidifier_set_nightlight(device, |p| {
                 p.r = r;
                 p.g = g;
                 p.b = b;
@@ -844,7 +676,7 @@ impl State {
         if let Some(lan_dev) = &device.lan_device {
             let color = crate::lan_api::DeviceColor { r, g, b };
             log::info!("Using LAN API to set {device} color");
-            dispatch.bind(lan_dev).send_color_rgb(color).await?;
+            lan_dev.send_color_rgb(color).await?;
             // Clear before polling: poll_lan_api emits the state notification, so the
             // scene must already be cleared or HA briefly sees the new color + old scene.
             self.device_mut(&device.sku, &device.id)
@@ -859,10 +691,7 @@ impl State {
             if let Some(iot) = self.get_iot_client().await {
                 if let Some(info) = &device.undoc_device_info {
                     log::info!("Using IoT API to set {device} color");
-                    dispatch
-                        .bind(&iot)
-                        .set_color_rgb(&info.entry, r, g, b)
-                        .await?;
+                    iot.set_color_rgb(&info.entry, r, g, b).await?;
                     self.record_color_command(
                         device,
                         PendingColor::Rgb(crate::lan_api::DeviceColor { r, g, b }),
@@ -877,7 +706,7 @@ impl State {
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} color");
-                dispatch.bind(&client).set_color_rgb(info, r, g, b).await?;
+                client.set_color_rgb(info, r, g, b).await?;
                 self.record_color_command(
                     device,
                     PendingColor::Rgb(crate::lan_api::DeviceColor { r, g, b }),
@@ -1192,8 +1021,7 @@ impl State {
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
                 log::info!("Using Platform API to set {device} target temperature to {target}");
-                self.dispatch(device)
-                    .bind(&client)
+                client
                     .set_target_temperature(info, instance_name, target)
                     .await?;
                 return Ok(());
@@ -1273,10 +1101,8 @@ impl State {
                         // touching the canonical device map on this hot path.
                         MusicModeSettings::default()
                     };
-                    let (capability, value) = client.resolve_scene(info, scene, settings).await?;
-                    self.dispatch(device)
-                        .bind(&client)
-                        .control_device(info, &capability, value)
+                    client
+                        .set_scene_by_name_with_music_settings(info, scene, settings)
                         .await?;
                     self.record_active_scene(device, Some(scene)).await?;
                     return Ok(());
@@ -1286,11 +1112,7 @@ impl State {
 
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} to scene {scene}");
-            let encoded = lan_dev.encode_scene_by_name(scene).await?;
-            self.dispatch(device)
-                .bind(lan_dev)
-                .send_real(encoded)
-                .await?;
+            lan_dev.set_scene_by_name(scene).await?;
 
             self.record_active_scene(device, Some(scene)).await?;
             return Ok(());
@@ -1314,15 +1136,9 @@ impl State {
 
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} music palette");
-            self.dispatch(device)
-                .bind(lan_dev)
-                .send_real(encoded.clone())
-                .await?;
+            lan_dev.send_real(encoded.clone()).await?;
             sleep(Duration::from_millis(300)).await;
-            self.dispatch(device)
-                .bind(lan_dev)
-                .send_real(encoded)
-                .await?;
+            lan_dev.send_real(encoded).await?;
             // The device no longer shows whatever scene the bridge last
             // applied; music mode replaces it.
             self.record_active_scene(device, None).await?;
@@ -1363,12 +1179,10 @@ impl State {
     /// also answers on the LAN: nobody has seen the frame work over the
     /// LAN, and a UDP send gets no reply, so a strip that ignored it would
     /// still show the switch as on. Without a session or an account entry
-    /// for the device nothing is sent or published. Explicit ON still cancels
-    /// the pending power-off but leaves the mode latch unchanged.
-    /// Leaving the mode is any colour write: see
+    /// for the device nothing is sent, the record stays as it was and
+    /// nothing is published. Leaving the mode is any colour write: see
     /// `device_leave_video_mode`.
     pub async fn device_set_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
-        self.dispatch(device).handoff(None).await;
         let encoded = crate::ble::video_mode_command(true, false, 100).base64();
 
         if let Some((iot, info)) = self
@@ -1377,10 +1191,7 @@ impl State {
             .zip(device.undoc_device_info.as_ref())
         {
             log::info!("Using IoT API to set {device} video mode");
-            self.dispatch(device)
-                .bind(&iot)
-                .send_real(&info.entry, encoded)
-                .await?;
+            iot.send_real(&info.entry, encoded).await?;
             return self.latch_video_mode_on(device).await;
         }
 
@@ -1426,7 +1237,7 @@ impl State {
     /// device whose `type` the Platform API leaves out has no light-only
     /// power command.
     ///
-    /// A device recorded out of video mode with no power-off due is left alone:
+    /// A device the bridge has recorded as out of video mode is left alone:
     /// writing the colour would wake a dark strip and wipe a running scene,
     /// for example when an automation switches Dream View off every time the
     /// TV goes off. With the record on or unknown the exit is sent. The
@@ -1436,16 +1247,10 @@ impl State {
     /// the colour write and of the status read and Home Assistant update
     /// behind it: those can fail after the colour has reached the device,
     /// and the strip would stay on. The first error is returned.
-    ///
-    /// If the colour was accepted but power-off failed, another explicit
-    /// OFF retries just the power-off, choosing a route from current state.
-    /// Another control or a report that the strip is off settles it.
     pub async fn device_leave_video_mode(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
         let stored = self.device_by_id(&device.id).await;
         let current = stored.as_ref().unwrap_or(device);
-        let retry_power_off = current.video_mode() == Some(false)
-            && matches!(current.video_power_off, VideoPowerOff::Retry(_));
-        if current.video_mode() == Some(false) && !retry_power_off {
+        if current.video_mode() == Some(false) {
             log::info!("{device} is recorded as out of video mode; nothing to send");
             return Ok(());
         }
@@ -1479,21 +1284,14 @@ impl State {
         let target = without_lan.as_ref().unwrap_or(current);
 
         let colour_written: anyhow::Result<()> = async {
-            if retry_power_off {
-                log::info!("Retrying the power-off that leaving video mode owes {device}");
-            } else if let Some((iot, info)) = &stand_in {
+            if let Some((iot, info)) = &stand_in {
                 log::info!("Using IoT API to leave video mode on {device}");
                 match restore {
                     PendingColor::Kelvin(kelvin) => {
-                        Dispatch::Untracked
-                            .bind(iot)
-                            .set_color_temperature(&info.entry, kelvin)
-                            .await?;
+                        iot.set_color_temperature(&info.entry, kelvin).await?;
                     }
                     PendingColor::Rgb(color) => {
-                        Dispatch::Untracked
-                            .bind(iot)
-                            .set_color_rgb(&info.entry, color.r, color.g, color.b)
+                        iot.set_color_rgb(&info.entry, color.r, color.g, color.b)
                             .await?;
                     }
                 }
@@ -1522,79 +1320,34 @@ impl State {
             } else {
                 match restore {
                     PendingColor::Kelvin(kelvin) => {
-                        self.device_set_color_temperature_with_dispatch(
-                            target,
-                            kelvin,
-                            Dispatch::Untracked,
-                        )
-                        .await?;
+                        self.device_set_color_temperature(target, kelvin).await?;
                     }
                     PendingColor::Rgb(color) => {
-                        self.device_set_color_rgb_with_dispatch(
-                            target,
-                            color.r,
-                            color.g,
-                            color.b,
-                            Dispatch::Untracked,
-                        )
-                        .await?;
+                        self.device_set_color_rgb(target, color.r, color.g, color.b)
+                            .await?;
                     }
                 }
             }
             Ok(())
         }
         .await;
-        let restore_power = was_powered_off || retry_power_off;
-        {
+        if colour_written.is_ok() {
             let mut stored = self.device_mut(&device.sku, &device.id).await;
-            if retry_power_off && !matches!(stored.video_power_off, VideoPowerOff::Retry(_)) {
-                return Ok(());
-            }
-            if colour_written.is_ok() && !retry_power_off {
-                stored.set_active_scene(None);
-                stored.set_video_mode(false);
-            }
-            if restore_power && stored.video_mode() == Some(false) {
-                stored.video_power_off = VideoPowerOff::Sending(Instant::now());
-            }
+            stored.set_active_scene(None);
+            stored.set_video_mode(false);
         }
 
-        let restored_power = if !restore_power {
+        let restored_power = if !was_powered_off {
             Ok(())
         } else if let Some((iot, info)) = &stand_in {
-            let sent = Dispatch::Untracked
-                .bind(iot)
-                .set_power_state(&info.entry, false)
-                .await;
+            let sent = iot.set_power_state(&info.entry, false).await;
             if sent.is_ok() {
                 self.record_power_command(device, false).await;
             }
             sent
-        } else if let Some(lan) = &target.lan_device {
-            async {
-                lan.send_turn(false).await?;
-                let off = self.read_lan_status(lan, |status| !status.on).await?;
-                anyhow::ensure!(
-                    off,
-                    "LAN power-off was not confirmed when leaving video mode"
-                );
-                Ok(())
-            }
-            .await
         } else {
-            self.device_power_on_with_dispatch(target, false, Dispatch::Untracked)
-                .await
+            self.device_power_on(target, false).await
         };
-        if restore_power {
-            let mut stored = self.device_mut(&device.sku, &device.id).await;
-            if let VideoPowerOff::Sending(started) = stored.video_power_off {
-                stored.video_power_off = if restored_power.is_err() {
-                    VideoPowerOff::Retry(started)
-                } else {
-                    VideoPowerOff::Idle
-                };
-            }
-        }
         // The device guard is released: notifying while holding it deadlocks.
         let notified = self.notify_of_state_change(&device.id).await;
         for (step, result) in [
@@ -1727,288 +1480,6 @@ mod tests {
     use super::*;
     use crate::platform_api::test::SceneCatalogFixture;
     use crate::platform_api::{GoveeApiClient, HttpDeviceInfo};
-
-    #[tokio::test]
-    async fn handoff_only_cancels_a_live_retry_and_never_inserts_a_device() {
-        let state = State::new();
-        let id = "AA:BB:CC:DD:EE:FF:01:01";
-        let stale = Device::new("H605C", id);
-        let dispatch = state.dispatch(&stale);
-        dispatch.handoff(None).await;
-        assert!(state.device_by_id(id).await.is_none());
-        let started = Instant::now();
-        for (before, after) in [
-            (VideoPowerOff::Idle, VideoPowerOff::Idle),
-            (
-                VideoPowerOff::Sending(started),
-                VideoPowerOff::Sending(started),
-            ),
-            (VideoPowerOff::Retry(started), VideoPowerOff::Idle),
-        ] {
-            state.device_mut("H605C", id).await.video_power_off = before;
-            dispatch.handoff(None).await;
-            dispatch.handoff(None).await;
-            assert_eq!(state.device_by_id(id).await.unwrap().video_power_off, after);
-        }
-    }
-
-    #[tokio::test]
-    async fn handoff_for_a_shortcut_only_clears_matching_retries() {
-        use crate::service::hass::tests::iot_entry;
-        let state = State::new();
-        let started = Instant::now();
-        let retry = VideoPowerOff::Retry(started);
-        let sending = VideoPowerOff::Sending(started);
-        // Two strips stay listed under one topic when a refresh has moved it
-        // to another strip but the old entry has not been replaced.
-        let strips = [
-            ("01", Some("test/a"), retry, VideoPowerOff::Idle),
-            ("02", Some("test/a"), retry, VideoPowerOff::Idle),
-            ("03", Some("test/a"), sending, sending),
-            (
-                "04",
-                Some("test/a"),
-                VideoPowerOff::Idle,
-                VideoPowerOff::Idle,
-            ),
-            ("05", Some("test/b"), retry, retry),
-            ("06", None, retry, retry),
-        ]
-        .map(|(n, topic, before, after)| {
-            (format!("AA:BB:CC:DD:EE:FF:01:{n}"), topic, before, after)
-        });
-        for (id, topic, before, _) in &strips {
-            let mut device = state.device_mut("H605C", id).await;
-            if let Some(topic) = topic {
-                device.set_undoc_device_info(iot_entry(id, topic), None);
-            }
-            device.video_power_off = *before;
-        }
-        for topic in [None, Some("test/A"), Some("test/unknown")] {
-            Dispatch::Shortcut(&state).handoff(topic).await;
-            for (id, _, before, _) in &strips {
-                assert_eq!(
-                    state.device_by_id(id).await.unwrap().video_power_off,
-                    *before
-                );
-            }
-        }
-        Dispatch::Shortcut(&state).handoff(Some("test/a")).await;
-        for (id, _, _, after) in &strips {
-            assert_eq!(
-                state.device_by_id(id).await.unwrap().video_power_off,
-                *after
-            );
-        }
-        assert_eq!(state.devices().await.len(), strips.len());
-    }
-
-    /// Stops the shortcut between its two messages by queueing on the device
-    /// map right behind its first handoff.
-    #[tokio::test]
-    async fn strip_found_between_two_messages_is_cleared() {
-        use crate::service::hass::tests::{
-            connected_client, first_shortcut_targets, iot_entry, poll_once, spawn_capturing_broker,
-        };
-        let first = "AA:BB:CC:DD:EE:FF:01:01";
-        let late = "AA:BB:CC:DD:EE:FF:01:02";
-        let owed = VideoPowerOff::Retry(Instant::now());
-        for (messages, found_in_time) in
-            [(["test/b", "test/a"], false), (["test/a", "test/b"], true)]
-        {
-            let (port, _published) = spawn_capturing_broker();
-            let state = State::new();
-            state
-                .set_iot_client(IotClient::from_client(connected_client(port).await))
-                .await;
-            for id in [first, late] {
-                state.device_mut("H605C", id).await.video_power_off = owed;
-            }
-            state
-                .device_mut("H605C", first)
-                .await
-                .set_undoc_device_info(iot_entry(first, "test/a"), None);
-            let item = serde_json::from_value(serde_json::json!({
-                "name": "Test shortcut",
-                "entries": messages.map(|topic| serde_json::json!({"topic": topic, "msgs": [{"value": 1}]}))
-            }))
-            .unwrap();
-            let snapshot = state.device_by_id(first).await.unwrap();
-            let permit = state.acquire_device_update_permit(&snapshot).await.unwrap();
-            let mut shortcut = std::pin::pin!(state.activate_one_click(&item));
-            assert_eq!(
-                first_shortcut_targets(&state, shortcut.as_mut()).await,
-                [first]
-            );
-
-            let held = state.devices_by_id.lock().await;
-            drop(permit);
-            assert!(poll_once(shortcut.as_mut()).await.is_pending());
-            let mut between = std::pin::pin!(state.devices_by_id.lock());
-            assert!(poll_once(between.as_mut()).await.is_pending());
-            drop(held);
-            let discover = async {
-                let mut devices = between.await;
-                let expected = if messages[0] == "test/a" {
-                    VideoPowerOff::Idle
-                } else {
-                    owed
-                };
-                assert_eq!(devices[first].video_power_off, expected);
-                assert_eq!(devices[late].video_power_off, owed);
-                devices
-                    .get_mut(late)
-                    .unwrap()
-                    .set_undoc_device_info(iot_entry(late, "test/b"), None);
-            };
-            let (sent, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-                tokio::join!(shortcut, discover)
-            })
-            .await
-            .unwrap();
-            sent.unwrap();
-
-            let power_off = |id: &str| {
-                let id = id.to_string();
-                let state = &state;
-                async move { state.device_by_id(&id).await.unwrap().video_power_off }
-            };
-            assert_eq!(power_off(first).await, VideoPowerOff::Idle);
-            let expected = if found_in_time {
-                VideoPowerOff::Idle
-            } else {
-                owed
-            };
-            assert_eq!(power_off(late).await, expected, "{messages:?}");
-        }
-    }
-
-    /// A strip found while the shortcut waits is not reserved, so a power-off
-    /// it has already started keeps its own result.
-    #[tokio::test]
-    async fn late_strip_mid_power_off_keeps_its_own_result() {
-        use crate::service::hass::tests::{
-            connected_client, dark_strip_left_lit, dream_view_command, first_shortcut_targets,
-            iot_entry, payloads_on, poll_once, spawn_capturing_broker,
-        };
-        let first = "AA:BB:CC:DD:EE:FF:01:01";
-        let late = "AA:BB:CC:DD:EE:FF:42:2A";
-        for fails in [true, false] {
-            let (state, captured, fail_power) = dark_strip_left_lit().await;
-            fail_power.store(fails, std::sync::atomic::Ordering::SeqCst);
-            let (port, published) = spawn_capturing_broker();
-            state
-                .set_iot_client(IotClient::from_client(connected_client(port).await))
-                .await;
-            state
-                .device_mut("H605C", first)
-                .await
-                .set_undoc_device_info(iot_entry(first, "test/a"), None);
-            let item = serde_json::from_value(serde_json::json!({
-                "name": "Test shortcut", "entries": [
-                    {"topic": "test/a", "msgs": [{"value": 1}]},
-                    {"topic": "test/b", "msgs": [{"value": 2}]}
-                ]
-            }))
-            .unwrap();
-            let snapshot = state.device_by_id(first).await.unwrap();
-            let permit = state.acquire_device_update_permit(&snapshot).await.unwrap();
-            let mut shortcut = std::pin::pin!(state.activate_one_click(&item));
-            assert_eq!(
-                first_shortcut_targets(&state, shortcut.as_mut()).await,
-                [first]
-            );
-
-            let platform = state.platform_client.lock().await;
-            let mut off = std::pin::pin!(dream_view_command(&state, late, "OFF"));
-            let sending = tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    assert!(poll_once(off.as_mut()).await.is_pending());
-                    let power_off = state.device_by_id(late).await.unwrap().video_power_off;
-                    if matches!(power_off, VideoPowerOff::Sending(_)) {
-                        return power_off;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(captured.lock().unwrap().len(), 2);
-
-            state
-                .device_mut("H605C", late)
-                .await
-                .set_undoc_device_info(iot_entry(late, "test/b"), None);
-            drop(permit);
-            tokio::time::timeout(Duration::from_secs(3), shortcut)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                payloads_on(&published, "test/b", Duration::from_secs(2)).await,
-                [r#"{"value":2}"#]
-            );
-            assert_eq!(
-                state.device_by_id(late).await.unwrap().video_power_off,
-                sending
-            );
-            assert_eq!(captured.lock().unwrap().len(), 2);
-
-            drop(platform);
-            let result = tokio::time::timeout(Duration::from_secs(3), off)
-                .await
-                .unwrap();
-            assert_eq!(result.is_err(), fails);
-            let VideoPowerOff::Sending(started) = sending else {
-                unreachable!()
-            };
-            assert_eq!(
-                state.device_by_id(late).await.unwrap().video_power_off,
-                if fails {
-                    VideoPowerOff::Retry(started)
-                } else {
-                    VideoPowerOff::Idle
-                }
-            );
-            let requests = captured.lock().unwrap();
-            assert_eq!(requests.len(), 3);
-            assert_eq!(requests[2]["payload"]["device"], late);
-            assert_eq!(
-                requests[2]["payload"]["capability"]["instance"],
-                "powerSwitch"
-            );
-            assert_eq!(requests[2]["payload"]["capability"]["value"], 0);
-        }
-    }
-
-    #[test]
-    fn only_strictly_newer_off_queries_settle_a_power_attempt() {
-        let mut device = Device::new("H605C", "AA:BB:CC:DD:EE:FF:01:01");
-        let started = Instant::now();
-        let delta = Duration::from_millis(1);
-        for pending in [
-            VideoPowerOff::Sending(started),
-            VideoPowerOff::Retry(started),
-        ] {
-            for requested in [started - delta, started, started + delta] {
-                let expected = if requested > started {
-                    VideoPowerOff::Idle
-                } else {
-                    pending
-                };
-                device.video_power_off = pending;
-                device.set_lan_device_status_from_query(LanDeviceStatus::default(), requested);
-                assert_eq!(device.video_power_off, expected);
-                device.video_power_off = pending;
-                let report = serde_json::from_value(serde_json::json!({
-                    "sku":"H605C","device":device.id,
-                    "capabilities":[{"type":"devices.capabilities.on_off","instance":"powerSwitch","state":{"value":0}}]
-                })).unwrap();
-                device.set_http_device_state_from_poll(report, requested);
-                assert_eq!(device.video_power_off, expected);
-            }
-        }
-    }
 
     #[test]
     fn sensor_drift_does_not_count_as_a_state_change_after_control() {
