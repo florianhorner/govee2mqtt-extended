@@ -302,6 +302,19 @@ fn build_router(state: StateHandle) -> Router {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn a_shortcut_over_http_goes_out_at_once_when_another_lamp_does_not_answer() {
+    use crate::service::hass::tests::check_shortcut_goes_out_at_once;
+    check_shortcut_goes_out_at_once(|state, name| async move {
+        match activate_one_click(State(state), Path(name)).await {
+            Ok(_) => Ok(()),
+            Err(response) => Err(response.status().to_string()),
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
 #[test]
 fn test_build_router() {
     // axum has a history of chaning the URL syntax across

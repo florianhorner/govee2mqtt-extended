@@ -1220,7 +1220,7 @@ pub fn camel_case_to_space_separated(camel: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::hass_mqtt::instance::EntityInstance;
     use crate::platform_api::{
@@ -2402,7 +2402,7 @@ mod tests {
             .expect("an absent device is skipped, not an error");
     }
 
-    type CapturedPublishes = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+    pub(in crate::service) type CapturedPublishes = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
     /// Reads one MQTT packet: the first header byte and the packet body.
     fn read_mqtt_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
@@ -4120,5 +4120,172 @@ mod tests {
             "the power-off must follow the colour"
         );
         assert!(result.is_err(), "the failed publish must be reported");
+    }
+
+    const SHORTCUT_LAMPS: [(&str, &str); 2] = [
+        ("AA:BB:CC:DD:EE:FF:01:01", "test/a"),
+        ("AA:BB:CC:DD:EE:FF:01:02", "test/b"),
+    ];
+    const SHORTCUT: &str = "One-Click: Synthetic: Both on";
+
+    /// The shortcut list is cached once per process, so a test that seeds it
+    /// holds this until its handler has returned.
+    static SEEDED_SHORTCUT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Two lamps that the account connection reaches, and a cached Tap-to-Run
+    /// that switches both on.
+    pub(in crate::service) async fn two_lamps_and_a_shortcut() -> (
+        StateHandle,
+        CapturedPublishes,
+        tokio::sync::MutexGuard<'static, ()>,
+    ) {
+        use crate::cache::{cache_get, invalidate_key, CacheComputeResult, CacheGetOptions};
+
+        let seeded = SEEDED_SHORTCUT.lock().await;
+        let topic = |topic: &str| Some(serde_json::from_value(serde_json::json!(topic)).unwrap());
+        let mut list: crate::undoc_api::OneClickResponse =
+            from_json(include_str!("../../test-data/undoc-one-click.json")).unwrap();
+        let mut group = list.data.components.remove(1);
+        group.name = "Synthetic".to_string();
+        let shortcut = &mut group.one_clicks[0];
+        shortcut.name = "Both on".to_string();
+        let mut rule = shortcut.iot_rules.remove(0);
+        rule.rule.truncate(1);
+        rule.rule[0].iot_msg = serde_json::json!({"msg": {"cmd": "turn", "data": {"val": 1}}});
+        shortcut.iot_rules = SHORTCUT_LAMPS
+            .map(|(id, lamp_topic)| {
+                let mut rule = rule.clone();
+                rule.device_obj.device = Some(id.to_string());
+                rule.device_obj.topic = topic(lamp_topic);
+                rule
+            })
+            .to_vec();
+        invalidate_key("undoc-api", "one-click-shortcuts").unwrap();
+        let cached = CacheGetOptions {
+            topic: "undoc-api",
+            key: "one-click-shortcuts",
+            soft_ttl: Duration::from_secs(600),
+            hard_ttl: Duration::from_secs(900),
+            negative_ttl: Duration::from_secs(5),
+            allow_stale: true,
+        };
+        cache_get(cached, async { Ok(CacheComputeResult::Value(vec![group])) })
+            .await
+            .unwrap();
+
+        let (port, published) = spawn_capturing_broker();
+        let state = StateHandle::new(crate::service::state::State::new());
+        state
+            .set_iot_client(crate::service::iot::IotClient::from_client(
+                connected_client(port).await,
+            ))
+            .await;
+        state
+            .set_undoc_client(crate::undoc_api::GoveeUndocumentedApi::new(
+                "",
+                uuid::Uuid::new_v4().to_string(),
+            ))
+            .await;
+        for (id, lamp_topic) in SHORTCUT_LAMPS {
+            let mut entry = tv_backlight_undoc_entry();
+            entry.device = id.to_string();
+            entry.device_ext.device_settings.topic = topic(lamp_topic);
+            state
+                .device_mut("H6072", id)
+                .await
+                .set_undoc_device_info(entry, None);
+        }
+        (state, published, seeded)
+    }
+
+    /// Runs the shortcut while each lamp in turn is still waiting for the
+    /// answer to an earlier command. It must be done, with both lamps
+    /// switched on, before that answer.
+    pub(in crate::service) async fn check_shortcut_goes_out_at_once<F, Fut>(activate: F)
+    where
+        F: Fn(StateHandle, String) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        for (silent, _) in SHORTCUT_LAMPS {
+            let (state, published, _seeded) = two_lamps_and_a_shortcut().await;
+            let _earlier = state.resolve_device_for_control(silent).await.unwrap();
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                activate(state.clone(), SHORTCUT.to_string()),
+            )
+            .await
+            .expect("the shortcut must not wait for a lamp that does not answer")
+            .unwrap();
+
+            for (_, topic) in SHORTCUT_LAMPS {
+                assert_eq!(
+                    switched_on(&payloads_on(&published, topic, Duration::from_secs(2)).await),
+                    [true],
+                    "{topic}"
+                );
+            }
+        }
+    }
+
+    /// Whether each power command switched the lamp on.
+    fn switched_on(payloads: &[String]) -> Vec<bool> {
+        payloads
+            .iter()
+            .map(|payload| {
+                let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(payload["msg"]["cmd"], "turn");
+                payload["msg"]["data"]["val"] == 1
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_goes_out_at_once_when_another_lamp_does_not_answer() {
+        check_shortcut_goes_out_at_once(|state, name| async move {
+            mqtt_oneclick(Payload(name), State(state))
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+        .await;
+    }
+
+    /// One lamp does not answer, the shortcut switches both on, then the
+    /// other lamp is switched off. That lamp must end up off.
+    #[tokio::test]
+    async fn a_later_off_is_not_undone_by_a_shortcut() {
+        for (silent, other) in [(0, 1), (1, 0)] {
+            let (state, published, _seeded) = two_lamps_and_a_shortcut().await;
+            let (other, topic) = SHORTCUT_LAMPS[other];
+            let earlier = state
+                .resolve_device_for_control(SHORTCUT_LAMPS[silent].0)
+                .await
+                .unwrap();
+
+            let shortcut = tokio::spawn(mqtt_oneclick(
+                Payload(SHORTCUT.to_string()),
+                State(state.clone()),
+            ));
+            payloads_on(&published, topic, Duration::from_secs(1)).await;
+            let off = tokio::spawn(mqtt_switch_command(
+                Payload("OFF".to_string()),
+                Params(IdAndInst {
+                    id: other.to_string(),
+                    instance: "powerSwitch".to_string(),
+                }),
+                State(state.clone()),
+            ));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(earlier);
+            shortcut.await.unwrap().unwrap();
+            off.await.unwrap().unwrap();
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                switched_on(&payloads_on(&published, topic, Duration::ZERO).await),
+                [true, false],
+                "the shortcut's on, then the later off"
+            );
+        }
     }
 }
