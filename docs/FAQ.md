@@ -73,18 +73,27 @@ the camera sync itself:
   ignored it would still show the switch as on.
 * Switching **off** restores the last known colour or colour temperature.
   Without a saved colour it uses 6500 K white. If the light was off, the
-  bridge then tries to turn it off again.
-  It uses whichever route the device's colour commands use (LAN, AWS IoT or
-  the Platform API), so it can still send a colour even if switching on
-  failed. If the LAN colour request times out, you can try **off** again.
-  Once the bridge has recorded Dream View as off, it ignores further off
-  commands.
+  bridge then tries to turn it off again. If that fails, the light stays on
+  and another **off** changes nothing, so switch the light itself off.
+  Switching Dream View off uses whichever route the device's colour commands
+  use (LAN, AWS IoT or the Platform API), so it can still send a colour even
+  if switching on failed. If the LAN colour request times out, you can try
+  **off** again. Once the bridge has recorded Dream View as off, it ignores
+  further off commands.
 * The switch shows what the bridge last commanded, not something the device
   confirmed (Govee reports nothing for it). It reads *unknown* until the
   bridge has sent one.
 * After a bridge restart the record is unknown, so switching off writes the
-  colour: it may briefly light a strip that was off, or leave it on when the
-  bridge does not know its power state.
+  colour even if the sync never ran: it replaces a running scene, and it may
+  briefly light a strip that was off, or leave it on when the bridge does not
+  know its power state.
+* A Tap-to-Run does not wait until Dream View is switched off. If you use one
+  right after Dream View **off**, a light that it switches on can go off again,
+  and a light that it switches off can come on again. When Govee is slow or
+  does not answer, that can happen up to two minutes later, or later still if
+  other commands for the light were waiting. Switch the light itself on or off
+  then: the bridge sends that after its commands for Dream View. A second
+  Tap-to-Run in that time can lose as well.
 * The switch does not track sync started in the Govee app. A colour, colour
   temperature or scene command ends sync. If the switch was on, it changes
   to off. An unknown switch stays unknown.

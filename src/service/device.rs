@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::Instant;
 
 /// A colour or colour temperature the bridge sent over the Platform API or
 /// AWS IoT, which the device has not necessarily reported back yet.
@@ -20,23 +19,6 @@ use std::time::Instant;
 pub enum PendingColor {
     Rgb(DeviceColor),
     Kelvin(u32),
-}
-
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum VideoPowerOff {
-    #[default]
-    Idle,
-    Sending(Instant),
-    Retry(Instant),
-}
-
-impl VideoPowerOff {
-    fn predates(self, requested: Instant) -> bool {
-        match self {
-            Self::Idle => false,
-            Self::Sending(started) | Self::Retry(started) => requested > started,
-        }
-    }
 }
 
 /// The newest of several observation times.
@@ -150,8 +132,6 @@ pub struct Device {
     /// The last colour or colour temperature the bridge sent, and when. It
     /// is kept for the same reason as `power_command`.
     color_command: Option<(PendingColor, DateTime<Utc>)>,
-
-    pub(super) video_power_off: VideoPowerOff,
 }
 
 impl std::fmt::Display for Device {
@@ -343,17 +323,6 @@ impl Device {
 
     /// Update the LAN device status information
     pub fn set_lan_device_status(&mut self, status: LanDeviceStatus) -> bool {
-        self.set_lan_device_status_from_query(status, Instant::now())
-    }
-
-    pub(crate) fn set_lan_device_status_from_query(
-        &mut self,
-        status: LanDeviceStatus,
-        requested: Instant,
-    ) -> bool {
-        if !status.on && self.video_power_off.predates(requested) {
-            self.video_power_off = VideoPowerOff::Idle;
-        }
         let changed = self
             .lan_device_status
             .as_ref()
@@ -366,9 +335,6 @@ impl Device {
     }
 
     pub fn set_iot_device_status(&mut self, status: LanDeviceStatus) {
-        if !status.on && self.last_iot_power_update > self.last_iot_device_status_update {
-            self.video_power_off = VideoPowerOff::Idle;
-        }
         self.iot_device_status.replace(status);
         self.last_iot_device_status_update.replace(Utc::now());
         // Without a native nightlight report, an appliance IoT packet says
@@ -391,23 +357,7 @@ impl Device {
         self.last_http_device_update.replace(Utc::now());
     }
 
-    #[cfg(test)]
     pub fn set_http_device_state(&mut self, state: HttpDeviceState) {
-        self.set_http_device_state_from_poll(state, Instant::now());
-    }
-
-    pub(super) fn set_http_device_state_from_poll(
-        &mut self,
-        state: HttpDeviceState,
-        requested: Instant,
-    ) {
-        if self.video_power_off.predates(requested)
-            && state
-                .capability_by_instance("powerSwitch")
-                .is_some_and(|cap| cap.state["value"] == 0)
-        {
-            self.video_power_off = VideoPowerOff::Idle;
-        }
         self.http_device_state.replace(state);
         self.last_http_device_state_update.replace(Utc::now());
         self.clear_scene_if_light_powered_off(self.compute_http_device_state());
