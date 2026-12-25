@@ -161,9 +161,9 @@ not cover the publish path, which runs only on a tag.
 
 Run release preparation from an attached, non-`main` branch whose `HEAD` matches
 remote `main`. The local `main` branch may be stale. Use a full clone with all tags,
-made with the address that ends in `.git`. In a shallow or partial checkout the script
-can stop because the baseline tag is missing or "not an ancestor", or while it writes the
-changelog. Delete `scripts/__pycache__` if an earlier test run left it.
+made with the address that ends in `.git`. The script refuses a shallow clone. Without all
+tags or in a partial clone it can stop because the baseline tag is missing, or while it
+writes the changelog. Delete `scripts/__pycache__` if an earlier test run left it.
 `prepare-release.sh` accepts `origin` only at the exact addresses it lists.
 `validate-release-publication.sh` runs on GitHub and accepts github.com only.
 
@@ -215,9 +215,11 @@ on this tag, even if the job fails after that, and stays there until the next re
   blocks moving and deleting `20*` tags. After explicit approval, close the metadata PR
   without merging it. If it is already merged, merge a PR that reverts it. That takes back
   the version, not its code, and the script does not check for a repair: repair the code on
-  `main` before the next release. If the metadata PR was never merged, the next release needs
-  a new commit on `main` with a successful Container Build run. Without a new commit the
-  script stops because the tag already exists.
+  `main` before the next release. Also wait until the Container Build run of the failed tag
+  has ended or was cancelled, because it could still move `latest` to that version. The
+  script does not check that either. If the metadata PR was never merged, the next release
+  needs a new commit on `main` with a successful Container Build run. Without a new commit
+  the script stops because the tag already exists.
 
 On a tag event, `build.yml` runs `scripts/validate-release-publication.sh` before any
 registry-writing job. It requires the remote tag to resolve to the checked-out commit and

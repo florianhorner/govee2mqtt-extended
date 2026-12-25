@@ -270,6 +270,14 @@ class ReleaseFixture:
               printf 'injected git-cliff failure\n' >&2
               exit 93
             fi
+            for argument in "$@"; do
+              case "$argument" in
+                --*' '*)
+                  printf 'unexpected argument: %s\n' "$argument" >&2
+                  exit 2
+                  ;;
+              esac
+            done
             tag=
             while [ "$#" -gt 0 ]; do
               if [ "$1" = --tag ]; then
@@ -467,6 +475,7 @@ class PrepareReleaseTests(unittest.TestCase):
         repair_date: str,
         outcome: str,
         version_line: str = 'version: "{}"',
+        commits_before_repair: int = 0,
     ) -> str:
         """Tag the candidate, let its release fail, stay or be taken back, add a repair."""
 
@@ -509,6 +518,9 @@ class PrepareReleaseTests(unittest.TestCase):
             commit("fix: any title", when)
             fixture._git("switch", main, cwd=fixture.work)
             merge("back", when)
+        for number in range(commits_before_repair):
+            (fixture.work / "other.txt").write_text(f"{number}\n", encoding="utf-8")
+            commit(f"feat(test): change {number}", when)
         fixture._git("switch", "feature", cwd=fixture.work)
         (fixture.work / "payload.txt").write_text("repair\n", encoding="utf-8")
         commit("fix(test): repair the release", when)
@@ -617,6 +629,18 @@ class PrepareReleaseTests(unittest.TestCase):
                 self.assertEqual(refused, result.returncode != 0, result.stderr)
                 if refused:
                     self.assertIn(f"needs a later date than {tag}", result.stderr)
+
+    def test_a_shallow_clone_is_refused(self) -> None:
+        fixture = self.fixture()
+        self._later_release(
+            fixture, "2026-12-23", "2026-12-23", "taken back", commits_before_repair=7
+        )
+        fixture._git("fetch", "--depth", "5", "origin", "main", cwd=fixture.work)
+        result = fixture.run("--check", "--expected-head", fixture.candidate)
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("this clone is shallow", result.stderr)
+        self.assert_candidate_untouched(fixture)
+        self.assert_no_external_writes(fixture)
 
     def test_a_refused_address_is_printed_without_its_login(self) -> None:
         fixture = self.fixture()

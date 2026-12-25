@@ -139,6 +139,8 @@ done
 
 repo_root=$(git rev-parse --show-toplevel) || fail "not inside a Git worktree"
 cd "$repo_root"
+[ "$(git rev-parse --is-shallow-repository)" = false ] ||
+  fail "this clone is shallow, so main's history may be incomplete: use a full clone with all tags"
 [ -f addon/config.yaml ] || fail "missing addon/config.yaml"
 [ -f addon/CHANGELOG.md ] || fail "missing addon/CHANGELOG.md"
 [ -f scripts/cliff.toml ] || fail "missing scripts/cliff.toml"
