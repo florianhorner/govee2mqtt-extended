@@ -71,3 +71,30 @@ $ docker compose up -d
 ```console
 $ docker logs govee2mqtt --follow
 ```
+
+## Releases and the newest code
+
+For this fork, use one of these tags of `ghcr.io/florianhorner/govee2mqtt`:
+
+* `latest` changes only when a new release comes out.
+* `main` is built from the newest code on the `main` branch, before it is
+  released. Use it to try a fix early.
+* A release tag, such as `2026.12.14-2d2f5e01`, stays on that release. Use it to
+  go back if a new release causes trouble.
+
+To switch, set the whole `image:` line in your `docker-compose.yml`, for example to
+`image: ghcr.io/florianhorner/govee2mqtt:main`, and update.
+
+To update, read the
+[release notes](https://github.com/florianhorner/govee2mqtt-extended/releases),
+then run:
+
+```console
+$ docker compose pull
+$ docker compose up -d
+```
+
+If you go back to older code, for example from `main` to `latest`, entities that
+only the newer code creates can stay in Home Assistant and show old values.
+Restart Home Assistant and wait until your other Govee entities work again. Then
+delete the ones it still says are no longer provided.

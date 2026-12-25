@@ -19,6 +19,7 @@ GIT_CLIFF_IMAGE = (
     "ghcr.io/orhun/git-cliff/git-cliff:2.13.1@"
     "sha256:d49216b61658fc1b10bab6c5f82dfca03b8e37278618fdc3db235d95cf3c33f5"
 )
+FORWARDING_URL = "https://git.capy.ai/florianhorner/govee2mqtt-extended.git"
 
 
 class ReleaseFixture:
@@ -141,7 +142,7 @@ class ReleaseFixture:
             #!/bin/sh
             printf 'git|%s\n' "$*" >> "$RELEASE_TEST_COMMAND_LOG"
             if [ "${{1-}} ${{2-}} ${{3-}}" = 'remote get-url origin' ]; then
-              printf '%s\n' 'https://github.com/florianhorner/govee2mqtt-extended.git'
+              printf '%s\n' "${{RELEASE_TEST_FETCH_URL-https://github.com/florianhorner/govee2mqtt-extended.git}}"
               exit 0
             fi
             if [ "${{1-}} ${{2-}} ${{3-}} ${{4-}} ${{5-}}" = 'remote get-url --push --all origin' ]; then
@@ -309,12 +310,17 @@ class ReleaseFixture:
               printf 'injected python failure\n' >&2
               exit 91
             fi
+            if [ -z "${PYTHONDONTWRITEBYTECODE-}" ]; then
+              mkdir -p scripts/__pycache__
+              : > scripts/__pycache__/leftover.pyc
+            fi
             """,
         )
 
     def environment(self, **overrides: str) -> dict[str, str]:
         environment = os.environ.copy()
         environment.pop("TAG_NAME", None)
+        environment.pop("PYTHONDONTWRITEBYTECODE", None)
         environment.update(
             {
                 "PATH": f"{self.bin_dir}{os.pathsep}{environment['PATH']}",
@@ -576,6 +582,85 @@ class PrepareReleaseTests(unittest.TestCase):
         self.assertIn("push URL does not point at the owned fork", result.stderr)
         self.assert_candidate_untouched(fixture)
         self.assert_no_external_writes(fixture)
+
+    def test_forwarding_address_is_accepted_only_when_it_matches_exactly(self) -> None:
+        fixture = self.fixture()
+        accepted = fixture.run(
+            "--check",
+            "--expected-head",
+            fixture.candidate,
+            RELEASE_TEST_FETCH_URL=FORWARDING_URL,
+            RELEASE_TEST_PUSH_URL=FORWARDING_URL,
+        )
+        self.assertEqual(0, accepted.returncode, accepted.stderr)
+        self.assertIn("CHECK PASSED", accepted.stdout)
+
+        host = FORWARDING_URL.split("/")[2]
+        script = (REPO_ROOT / "scripts" / "prepare-release.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(f"\n    {FORWARDING_URL}) return 0 ;;\n", script)
+        self.assertEqual(1, script.count(host))
+        for refused in (
+            FORWARDING_URL.replace("https:", "http:"),
+            FORWARDING_URL.replace("//", "//user@"),
+            FORWARDING_URL.replace(host, f"{host}.example.com"),
+            FORWARDING_URL.replace(host, f"x{host}"),
+            FORWARDING_URL.replace(host, host.replace(".", "x", 1)),
+            FORWARDING_URL.replace("florianhorner/govee2mqtt-extended", "wez/govee2mqtt"),
+            FORWARDING_URL.replace("florianhorner", "wez"),
+            FORWARDING_URL.replace("-extended", ""),
+            FORWARDING_URL.removesuffix(".git"),
+            FORWARDING_URL.replace(host, host.upper()),
+            f"{FORWARDING_URL}/",
+            f"{FORWARDING_URL}?x",
+        ):
+            for direction in ("FETCH", "PUSH"):
+                with self.subTest(url=refused, direction=direction):
+                    result = fixture.run(
+                        "--check",
+                        "--expected-head",
+                        fixture.candidate,
+                        **{f"RELEASE_TEST_{direction}_URL": refused},
+                    )
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn(
+                        f"{direction.lower()} URL does not point at the owned fork",
+                        result.stderr,
+                    )
+        self.assert_candidate_untouched(fixture)
+        self.assert_no_external_writes(fixture)
+
+    def test_every_push_address_is_checked(self) -> None:
+        fixture = self.fixture()
+        unsafe = "https://github.com/wez/govee2mqtt.git"
+        for push_urls in (f"{FORWARDING_URL}\n{unsafe}", f"{unsafe}\n{FORWARDING_URL}"):
+            with self.subTest(push_urls=push_urls):
+                result = fixture.run(
+                    "--check",
+                    "--expected-head",
+                    fixture.candidate,
+                    RELEASE_TEST_PUSH_URL=push_urls,
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(
+                    f"push URL does not point at the owned fork: {unsafe}",
+                    result.stderr,
+                )
+        self.assert_candidate_untouched(fixture)
+        self.assert_no_external_writes(fixture)
+
+    def test_publication_preflight_refuses_the_forwarding_address(self) -> None:
+        fixture = self.fixture()
+        fixture._git("tag", fixture.tag, fixture.candidate, cwd=fixture.work)
+        fixture._git(
+            "push", "origin", f"refs/tags/{fixture.tag}", cwd=fixture.work
+        )
+
+        result = fixture.validate_publication(RELEASE_TEST_FETCH_URL=FORWARDING_URL)
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("does not point at the owned fork", result.stderr)
 
     def test_dirty_states_fail_before_gates_or_mutation(self) -> None:
         for dirty_kind in ("unstaged", "staged", "untracked"):
@@ -966,6 +1051,30 @@ class PrepareReleaseTests(unittest.TestCase):
         image_push = build.index("      - name: Build and push by digest")
         self.assertLess(build_executable, registry_login)
         self.assertLess(registry_login, image_push)
+
+    def test_only_a_release_tag_moves_latest(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "build.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(2, workflow.count("uses: docker/metadata-action@"))
+        rules = (
+            "          flavor: |\n"
+            "            latest=${{ github.ref_type == 'tag' }}\n"
+            "          tags: |\n"
+            "            type=ref,event=branch\n"
+            "            type=ref,event=tag\n"
+            "            type=ref,event=pr\n"
+            "      - name: "
+        )
+        self.assertEqual(2, workflow.count(rules))
+        self.assertIn(
+            "          docker buildx imagetools create \\\n"
+            "            ${{ github.event_name == 'pull_request' && '--dry-run' || '' }} \\\n"
+            """            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \\\n"""
+            "            $(printf '${{ env.IMAGE }}@sha256:%s ' *)\n",
+            workflow,
+        )
+        self.assertNotIn("value=latest", workflow)
 
     def test_pr_workflow_syntax_checks_each_release_script(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "pr.yml").read_text(

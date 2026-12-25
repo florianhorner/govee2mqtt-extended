@@ -33,7 +33,7 @@ Govee retired the server the bridge used for shortcuts, and [Tap-to-Run stopped 
 The guides show the original bridge by default. Use the repository or image below instead.
 
 - **[Home Assistant OS app](docs/ADDON.md):** Follow the guide for Advanced Mode and MQTT setup. Add `https://github.com/florianhorner/govee2mqtt-extended` as the app repository and install **Govee2MQTT Bridge (Fork)**.
-- **[Docker (including Home Assistant Container)](docs/DOCKER.md):** Use `image: ghcr.io/florianhorner/govee2mqtt:latest`. Keep the guide’s host networking and set `GOVEE_MQTT_HOST` to a broker address the container can reach. The guide’s `mqtt` is an example, not a broker the Compose file starts.
+- **[Docker (including Home Assistant Container)](docs/DOCKER.md):** Use `image: ghcr.io/florianhorner/govee2mqtt:latest`, which changes only when a new release comes out. Keep the guide’s host networking and set `GOVEE_MQTT_HOST` to a broker address the container can reach. The guide’s `mqtt` is an example, not a broker the Compose file starts.
 - [Configuration](docs/CONFIG.md) · [Check your model](docs/SKUS.md)
 
 <a name="check-your-first-light"></a>
