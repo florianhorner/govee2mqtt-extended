@@ -161,9 +161,9 @@ not cover the publish path, which runs only on a tag.
 
 Run release preparation from an attached, non-`main` branch whose `HEAD` matches
 remote `main`. The local `main` branch may be stale. Use a full clone with all tags,
-made with the address that ends in `.git`. In a shallow or partial checkout the script
-can stop because the baseline tag is missing or "not an ancestor", or while it writes the
-changelog. Delete `scripts/__pycache__` if an earlier test run left it.
+made with the address that ends in `.git`. The script refuses a shallow clone. Without all
+tags or in a partial clone it can stop because the baseline tag is missing, or while it
+writes the changelog. Delete `scripts/__pycache__` if an earlier test run left it.
 `prepare-release.sh` accepts `origin` only at the exact addresses it lists.
 `validate-release-publication.sh` runs on GitHub and accepts github.com only.
 
@@ -174,8 +174,18 @@ changelog. Delete `scripts/__pycache__` if an earlier test run left it.
 
 `--prepare` runs the Rust and Python gates, then creates one local commit containing only
 `addon/config.yaml` and `addon/CHANGELOG.md`. It creates no tag and makes no external write.
-The current `addon/config.yaml` version selects the changelog baseline, so an unrelated
-or abandoned `20*` tag cannot truncate the generated notes.
+The release tests need `jq`. The current `addon/config.yaml` version selects the changelog
+baseline. A `20*` tag after it belongs to a version `main` never offered or has taken back.
+The script skips that version and keeps its changes in the next changelog. It stops if such
+a tag exists and an open PR of this repository changes both metadata files, because that
+release is not over.
+
+On days 10 to 31 of October, November and December Home Assistant may not offer a second
+version with the same date. After `main` offered a version dated on one of these days, the
+script requires a later date. The date is that of the last merge into `main`, so waiting
+alone does not help: merge the repair on a later day. If it is already merged, the release
+needs one more merge that starts a Container Build run. Take a bad version back at once;
+only the repair waits.
 
 1. Open the metadata PR and wait for CI to pass. Keep it unmerged so the add-on does not
    advertise a version before its images exist.
@@ -201,17 +211,15 @@ on this tag, even if the job fails after that, and stays there until the next re
 - **The metadata PR is already merged and an add-on image is missing:** Home Assistant
   offers a version that cannot be installed. If a re-run does not fix it, revert that PR at
   once.
-- **A re-run does not help:** stop, and decide how to recover before changing anything else.
-  Leave the tag where it is: GitHub blocks moving and deleting `20*` tags. If
-  `addon/config.yaml` on `main` names the tag, the next release starts from it. Otherwise
-  `prepare-release.sh` refuses the next release even from a newer commit, because the tag
-  splits the changelog into two sections and the script cannot skip it. Never merge the
-  metadata PR of a failed release to get around that: it would offer that version to every
-  add-on user.
-
-A repair release needs a later date in its tag than the bad one, because Home Assistant may
-not offer a second version with the same date; the date is that of the released commit, not
-of the day you publish.
+- **A re-run does not help, or the version is bad:** leave the tag where it is; GitHub
+  blocks moving and deleting `20*` tags. After explicit approval, close the metadata PR
+  without merging it. If it is already merged, merge a PR that reverts it. That takes back
+  the version, not its code, and the script does not check for a repair: repair the code on
+  `main` before the next release. Also wait until the Container Build run of the failed tag
+  has ended or was cancelled, because it could still move `latest` to that version. The
+  script does not check that either. If the metadata PR was never merged, the next release
+  needs a new commit on `main` with a successful Container Build run. Without a new commit
+  the script stops because the tag already exists.
 
 On a tag event, `build.yml` runs `scripts/validate-release-publication.sh` before any
 registry-writing job. It requires the remote tag to resolve to the checked-out commit and

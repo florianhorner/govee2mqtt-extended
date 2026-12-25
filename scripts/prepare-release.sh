@@ -139,6 +139,8 @@ done
 
 repo_root=$(git rev-parse --show-toplevel) || fail "not inside a Git worktree"
 cd "$repo_root"
+[ "$(git rev-parse --is-shallow-repository)" = false ] ||
+  fail "this clone is shallow, so main's history may be incomplete: use a full clone with all tags"
 [ -f addon/config.yaml ] || fail "missing addon/config.yaml"
 [ -f addon/CHANGELOG.md ] || fail "missing addon/CHANGELOG.md"
 [ -f scripts/cliff.toml ] || fail "missing scripts/cliff.toml"
@@ -154,12 +156,18 @@ is_owned_remote_url() {
   esac
 }
 
-is_owned_remote_url "$remote_url" || fail "$release_remote fetch URL does not point at the owned fork: $remote_url"
+without_login() {
+  printf '%s\n' "$1" | sed 's#^\([A-Za-z0-9+.-]*://\)\{0,1\}.*@#\1<login>@#'
+}
+
+is_owned_remote_url "$remote_url" ||
+  fail "$release_remote fetch URL does not point at the owned fork: $(without_login "$remote_url")"
 push_urls=$(git remote get-url --push --all "$release_remote") || fail "cannot read $release_remote push URLs"
 [ -n "$push_urls" ] || fail "$release_remote has no push URL"
 while IFS= read -r push_url; do
   [ -n "$push_url" ] || fail "$release_remote returned an empty push URL"
-  is_owned_remote_url "$push_url" || fail "$release_remote push URL does not point at the owned fork: $push_url"
+  is_owned_remote_url "$push_url" ||
+    fail "$release_remote push URL does not point at the owned fork: $(without_login "$push_url")"
 done <<EOF
 $push_urls
 EOF
@@ -304,6 +312,64 @@ git show-ref --verify --quiet "refs/tags/$latest_release_tag" ||
 git merge-base --is-ancestor "$latest_release_tag" "$candidate" ||
   fail "the Latest GitHub Release is not an ancestor of the candidate"
 
+# Home Assistant can order two versions only without a leading zero in month and day.
+# If their date is the same, it almost always ranks neither as newer. On days 10 to 31
+# of October, November and December it may therefore not offer a second version with
+# the same date. On all other days it offers any other version.
+require_later_date() {
+  case "$1" in
+    20??.1[0-2].[123]?-*) ;;
+    *) return 0 ;;
+  esac
+  [ "$(printf '%.10s' "$tag_name" | tr -d .)" -gt "$(printf '%.10s' "$1" | tr -d .)" ] ||
+    fail "$tag_name needs a later date than $1, or Home Assistant may not offer it. The date is that of the last merge into $release_branch, so waiting alone does not help: merge the repair, or one more PR that starts a Container Build run, on a later day"
+}
+require_later_date "$previous_tag"
+
+# The version that main names is the one add-on users are offered, and it is the
+# baseline. A release tag after it was never offered, or was taken back. Such a tag
+# starts no changelog section. While an open metadata PR could still offer it, the
+# script stops.
+left_out=
+offered_versions=
+later_tags=$(
+  git for-each-ref --merged "$candidate" --no-merged "$previous_tag" \
+    --format='%(refname:strip=2)' 'refs/tags/20*'
+) || fail "cannot list the release tags after $previous_tag"
+if [ -n "$later_tags" ]; then
+  open_version_pull=$(
+    gh pr list --repo "$expected_repository" --base "$release_branch" --state open --limit 1000 \
+      --json number,isCrossRepository,files \
+      --jq '[.[] | select((.isCrossRepository | not) and ["addon/CHANGELOG.md", "addon/config.yaml"] - [.files[].path] == []) | .number][0] // "none"'
+  ) || fail "cannot read the open pull requests"
+  [ -n "$open_version_pull" ] || fail "GitHub returned no answer about open pull requests"
+  [ "$open_version_pull" = none ] ||
+    fail "PR #$open_version_pull changes both metadata files and is still open, so a release is not over. Never merge the metadata PR of a failed release; it has to be closed"
+  version_commits=$(git rev-list --first-parent "$previous_tag..$candidate" -- addon/config.yaml) ||
+    fail "cannot read the versions main has offered"
+  version_files=$(
+    for version_commit in $version_commits; do
+      git show "$version_commit:addon/config.yaml" || exit 1
+    done
+  ) || fail "cannot read the versions main has offered"
+  offered_versions=$(
+    printf '%s\n' "$version_files" |
+      sed -n "s/^version[[:space:]]*:[[:space:]]*[\"']\{0,1\}\([^\"'[:space:]#]*\).*/\1/p"
+  )
+fi
+for later_tag in $later_tags; do
+  if printf '%s\n' "$offered_versions" | grep -Fqx -- "$later_tag"; then
+    require_later_date "$later_tag"
+    left_out_reason="offered and taken back"
+  else
+    left_out_reason="never offered to add-on users"
+  fi
+  [ "$later_tag" != "$latest_release_tag" ] || latest_release_tag=$previous_tag
+  printf 'Skipped version: %s (%s). Its changes are part of this release and its changelog.\n' \
+    "$later_tag" "$left_out_reason"
+  left_out="${left_out:+$left_out|}$(printf '%s' "$later_tag" | sed 's/[.$+(){}|]/\\&/g')"
+done
+
 ci_run=$(
   gh run list --repo "$expected_repository" \
     --workflow build.yml \
@@ -363,6 +429,7 @@ generate_changelog() {
       --repository "$git_common_dir" \
       --config "$repo_root/scripts/cliff.toml" \
       --tag "$tag_name" \
+      ${left_out:+--ignore-tags "^($left_out)\$"} \
       "$previous_tag..$candidate" > "$tmp_changelog"; then
       return 1
     fi
@@ -379,6 +446,7 @@ generate_changelog() {
     --repository /repo.git \
     --config /cliff.toml \
     --tag "$tag_name" \
+    ${left_out:+--ignore-tags "^($left_out)\$"} \
     "$previous_tag..$candidate" > "$tmp_changelog"; then
     return 1
   fi
