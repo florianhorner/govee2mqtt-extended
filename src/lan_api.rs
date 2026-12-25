@@ -800,6 +800,11 @@ async fn lan_disco(
     options: DiscoOptions,
     inner: Arc<ClientInner>,
 ) -> anyhow::Result<Receiver<LanDevice>> {
+    #[cfg(test)]
+    let listener_guard = {
+        static PORT: Mutex<()> = Mutex::const_new(());
+        PORT.lock().await
+    };
     let listen = UdpSocket::bind(("0.0.0.0", LISTEN_PORT)).await.context(
         "Cannot bind to UDP Port 4002, which is required \
         for the Govee LAN API to function. Most likely cause is that you \
@@ -896,6 +901,8 @@ async fn lan_disco(
     }
 
     tokio::spawn(async move {
+        #[cfg(test)]
+        let _listener_guard = listener_guard;
         if let Err(err) = run_disco(&options, listen, tx, inner).await {
             log::error!("Error at the disco: {err:#}");
         }
